@@ -69,10 +69,17 @@ contract ArbitratorRegistry is ReentrancyGuard {
     // ─── State ───────────────────────────────────────────────────────────────
 
     struct Arbitrator {
-        uint256 stake; // USDC, base units
+        uint192 stake; // USDC, base units (packed with stakedSinceBlock: 1 slot)
+        uint64 stakedSinceBlock; // v5 R5/R9: block the stake went 0 -> >0 (0 = not staked)
         uint256 pendingTotal; // v5 D5: sum of all open unbond tranches
-        uint256 stakedSinceBlock; // v5 R5/R9: block the stake went 0 -> >0 (0 = not staked)
         string chatPubkey; // for dispute-time CK encryption (Shamir rev 3)
+    }
+
+    /// @dev Historical free-stake checkpoint (anti-JIT-top-up): records an arbitrator's
+    ///      free stake at the end of each block where `stake` or `pendingTotal` changed.
+    struct StakeCheckpoint {
+        uint64 blockNumber;
+        uint192 freeStake;
     }
 
     /// v5 D5: each withdrawal request is its own tranche with its own clock.
@@ -83,11 +90,10 @@ contract ArbitratorRegistry is ReentrancyGuard {
 
     /// Most open withdrawal tranches per arbitrator (bounds the withdraw loop).
     uint256 public constant MAX_TRANCHES = 8;
-    /// v5 B: rejection-sampling tries before the bounded walk in drawEligible.
-    uint256 public constant DRAW_TRIES = 16;
 
     mapping(address => Arbitrator) private _arbitrators;
     mapping(address => Tranche[]) private _tranches;
+    mapping(address => StakeCheckpoint[]) private _stakeCheckpoints;
     /// v5 F3/R3: slash compensation a recipient couldn't receive (e.g. a token blocklist); pull via withdrawOwed.
     /// Audit note: sum(owed) is held on top of sum(stake) — slashes move stake into owed, never mint it.
     mapping(address => uint256) public owed;
@@ -140,6 +146,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         require(_slaDuration > 0, "zero sla");
         require(_slaSlashBps > 0 && _slaSlashBps <= 10000, "bad slash");
         require(_overturnSlashBps > 0 && _overturnSlashBps <= 10000, "bad overturn");
+        require(_minStake <= type(uint192).max, "min stake overflow");
         STAKING_TOKEN = _stakingToken;
         STAKE_MULTIPLE = _stakeMultiple;
         UNBONDING_DELAY = _unbondingDelay;
@@ -183,26 +190,32 @@ contract ArbitratorRegistry is ReentrancyGuard {
     function stake(uint256 amount, string calldata chatPubkey) external nonReentrant {
         require(amount > 0, "zero");
         Arbitrator storage a = _arbitrators[msg.sender];
-        require(a.stake + amount >= MIN_STAKE, "below min stake");
+        uint256 newStake = uint256(a.stake) + amount;
+        require(newStake <= type(uint192).max, "stake overflow");
+        require(block.number <= type(uint64).max, "block overflow");
+        // Enforce MIN_STAKE against post-stake FREE stake (not gross stake), blocking the
+        // stake(MIN) -> requestUnbond(MIN) -> stake(1 wei) -> withdraw() sub-floor stub bloat vector.
+        require(newStake >= a.pendingTotal + MIN_STAKE, "below min stake");
         if (a.stake == 0) {
             require(bytes(chatPubkey).length > 0, "no pubkey");
             a.chatPubkey = chatPubkey;
             // R5: the draw admits only arbitrators staked strictly before a deal's creation block.
-            a.stakedSinceBlock = block.number;
+            a.stakedSinceBlock = uint64(block.number);
             if (_arbIndex[msg.sender] == 0) {
                 _arbList.push(msg.sender);
                 _arbIndex[msg.sender] = _arbList.length;
             }
         }
         STAKING_TOKEN.safeTransferFrom(msg.sender, address(this), amount);
-        a.stake += amount;
+        a.stake = uint192(newStake);
+        _writeStakeCheckpoint(msg.sender);
         emit Staked(msg.sender, amount, a.chatPubkey);
     }
 
     /// @dev F4: swap-and-pop an arb out of the draw list the moment their stake
-    ///      hits 0 (full withdraw / slash-to-zero) so `drawPanel`'s walk stays
-    ///      bounded by arbs with skin in the game. Re-staking re-enters via the
-    ///      `_arbIndex == 0` branch in stake(). No-op when absent.
+    ///      hits 0 (full withdraw / slash-to-zero) so `_arbList` stays bounded by
+    ///      arbs with skin in the game. Re-staking re-enters via `_arbIndex == 0`
+    ///      in `stake()`. No-op when absent.
     function _removeFromList(address arb) internal {
         uint256 pos = _arbIndex[arb]; // position + 1
         if (pos == 0) return;
@@ -287,11 +300,12 @@ contract ArbitratorRegistry is ReentrancyGuard {
 
         address arb = asg.arb;
         address opener = asg.opener; // capture BEFORE delete (delete zeroes the struct)
-        slashedAmount = (_arbitrators[arb].stake * SLA_SLASH_BPS) / 10000;
+        slashedAmount = (uint256(_arbitrators[arb].stake) * SLA_SLASH_BPS) / 10000;
         require(_arbitrators[arb].stake >= slashedAmount, "low stake");
 
         openCases[arb] -= 1;
-        _arbitrators[arb].stake -= slashedAmount;
+        _arbitrators[arb].stake -= uint192(slashedAmount);
+        _writeStakeCheckpoint(arb);
         delete _assignments[deal];
         slashed[deal] = true;
 
@@ -331,9 +345,10 @@ contract ArbitratorRegistry is ReentrancyGuard {
     ///         slash lands before any withdrawal completes.)
     function slashOnOverturn(address arb) external returns (uint256 amount) {
         require(msg.sender == court, "not court");
-        amount = (_arbitrators[arb].stake * OVERTURN_SLASH_BPS) / 10000;
+        amount = (uint256(_arbitrators[arb].stake) * OVERTURN_SLASH_BPS) / 10000;
         if (amount == 0) return 0; // F8: nothing at stake: no transfer
-        _arbitrators[arb].stake -= amount;
+        _arbitrators[arb].stake -= uint192(amount);
+        _writeStakeCheckpoint(arb);
         if (_arbitrators[arb].stake == 0) _exit(arb);
         STAKING_TOKEN.safeTransfer(msg.sender, amount); // the court itself
         emit OverturnSlashed(arb, amount);
@@ -347,11 +362,12 @@ contract ArbitratorRegistry is ReentrancyGuard {
         require(openCases[msg.sender] == 0, "open cases");
         Arbitrator storage a = _arbitrators[msg.sender];
         require(amount > 0 && a.pendingTotal + amount <= a.stake, "bad amount");
-        uint256 remaining = a.stake - a.pendingTotal - amount;
+        uint256 remaining = uint256(a.stake) - a.pendingTotal - amount;
         require(remaining == 0 || remaining >= MIN_STAKE, "leave min or all");
         require(_tranches[msg.sender].length < MAX_TRANCHES, "too many tranches");
         _tranches[msg.sender].push(Tranche({amount: amount, since: block.timestamp}));
         a.pendingTotal += amount;
+        _writeStakeCheckpoint(msg.sender);
         emit UnbondRequested(msg.sender, amount, block.timestamp);
     }
 
@@ -371,23 +387,51 @@ contract ArbitratorRegistry is ReentrancyGuard {
             }
             uint256 amt = ts[i].amount;
             a.pendingTotal -= amt;
-            uint256 pay = amt > a.stake ? a.stake : amt;
-            a.stake -= pay;
+            uint256 pay = amt > a.stake ? uint256(a.stake) : amt;
+            a.stake -= uint192(pay);
             paid += pay;
             ts[i] = ts[ts.length - 1]; // swap-pop; re-examine index i
             ts.pop();
             removed++;
         }
         require(removed > 0, "nothing matured");
+        // If a prior slash left a sub-floor residual after all unbond tranches matured, sweep it cleanly
+        // so zero sub-MIN_STAKE stubs remain in `_arbList`.
+        if (a.stake > 0 && a.stake < MIN_STAKE && ts.length == 0) {
+            paid += uint256(a.stake);
+            a.stake = 0;
+        }
         if (a.stake == 0) _exit(msg.sender);
+        _writeStakeCheckpoint(msg.sender);
         if (paid > 0) STAKING_TOKEN.safeTransfer(msg.sender, paid);
         emit Unbonded(msg.sender, paid);
     }
 
-    /// @dev Stake reached 0: leave the draw list and forget the staking block (a later stake starts fresh).
+    /// @dev Record `arb`'s current free stake at `block.number`, coalescing same-block writes and
+    ///      skipping no-op cross-block pushes when freeStake is unchanged.
+    function _writeStakeCheckpoint(address arb) internal {
+        uint256 free = freeStakeOf(arb);
+        require(block.number <= type(uint64).max, "block overflow");
+        require(free <= type(uint192).max, "stake overflow");
+        StakeCheckpoint[] storage cps = _stakeCheckpoints[arb];
+        uint256 len = cps.length;
+        if (len > 0 && cps[len - 1].blockNumber == uint64(block.number)) {
+            cps[len - 1].freeStake = uint192(free);
+            return;
+        }
+        if (len > 0 && cps[len - 1].freeStake == uint192(free)) return;
+        cps.push(StakeCheckpoint({blockNumber: uint64(block.number), freeStake: uint192(free)}));
+    }
+
+    /// @dev Stake reached 0: leave the draw list, forget staking block, and clear any stale unbond tranches
+    ///      (e.g. from a slash-to-zero while tranches were pending) so a later stake starts completely fresh.
     function _exit(address arb) internal {
         _removeFromList(arb);
         _arbitrators[arb].stakedSinceBlock = 0;
+        if (_arbitrators[arb].pendingTotal != 0) {
+            _arbitrators[arb].pendingTotal = 0;
+            delete _tranches[arb];
+        }
     }
 
     /// @dev F3/R3: never let a recipient's blocklist revert a slash; park it for withdrawOwed.
@@ -412,52 +456,158 @@ contract ArbitratorRegistry is ReentrancyGuard {
     /// @notice F1: eligibility counts only stake NOT queued for withdrawal.
     function isEligible(address arb, uint256 dealAmount) public view returns (bool) {
         if (dealAmount == 0) return true;
-        uint256 free = freeStakeOf(arb);
-        if (free == 0) return false;
-        return free * STAKE_MULTIPLE >= dealAmount;
+        return freeStakeOf(arb) >= _minStakeRequired(dealAmount);
     }
 
     function freeStakeOf(address arb) public view returns (uint256) {
         Arbitrator storage a = _arbitrators[arb];
-        return a.stake > a.pendingTotal ? a.stake - a.pendingTotal : 0;
+        return a.stake > a.pendingTotal ? uint256(a.stake) - a.pendingTotal : 0;
     }
 
     function stakedSinceBlockOf(address arb) external view returns (uint256) {
         return _arbitrators[arb].stakedSinceBlock;
     }
 
-    /// @notice v5 B: a uniformly random arbitrator eligible for a deal, or address(0). Eligible = free stake
-    ///         covers the deal, not a party, staked strictly before the deal's creation block (R5). Up to
-    ///         DRAW_TRIES rejection-sampling picks, then a bounded walk from the first pick (so a sparse pool still
-    ///         finds a candidate). The seed comes from a future blockhash fixed at dispute time (template).
-    function drawEligible(bytes32 seed, uint256 dealAmount, address buyer, address seller, uint256 createdAtBlock)
-        external
-        view
-        returns (address)
-    {
-        uint256 n = _arbList.length;
-        if (n == 0) return address(0);
-        for (uint256 i = 0; i < DRAW_TRIES; i++) {
-            address c = _arbList[uint256(keccak256(abi.encode(seed, i))) % n];
-            if (_drawable(c, dealAmount, buyer, seller, createdAtBlock)) return c;
+    /// @notice Historical free stake of `arb` strictly before `blockNum` (i.e., at block `blockNum - 1`).
+    ///         Returns 0 if `blockNum == 0` or `arb` had no checkpoint strictly before `blockNum`.
+    function freeStakeBeforeBlock(address arb, uint256 blockNum) public view returns (uint256) {
+        if (blockNum == 0) return 0;
+        StakeCheckpoint[] storage cps = _stakeCheckpoints[arb];
+        uint256 len = cps.length;
+        if (len == 0) return 0;
+        if (cps[len - 1].blockNumber < blockNum) return cps[len - 1].freeStake;
+        if (cps[0].blockNumber >= blockNum) return 0;
+        uint256 lo = 0;
+        uint256 hi = len - 1;
+        while (lo + 1 < hi) {
+            uint256 mid = (lo + hi) >> 1;
+            if (cps[mid].blockNumber < blockNum) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
-        uint256 start = uint256(keccak256(abi.encode(seed, DRAW_TRIES))) % n;
-        for (uint256 k = 0; k < n; k++) {
-            address c = _arbList[(start + k) % n];
-            if (_drawable(c, dealAmount, buyer, seller, createdAtBlock)) return c;
-        }
-        return address(0);
+        return cps[lo].freeStake;
     }
 
-    function _drawable(address c, uint256 dealAmount, address buyer, address seller, uint256 createdAtBlock)
-        internal
-        view
-        returns (bool)
-    {
-        if (c == buyer || c == seller) return false;
-        uint256 since = _arbitrators[c].stakedSinceBlock;
-        if (since == 0 || since >= createdAtBlock) return false;
-        return isEligible(c, dealAmount);
+    /// @notice Effective stake usable for a deal created at `createdAtBlock`: enforces the
+    ///         strict `stakedSinceBlock < createdAtBlock` gate and returns the minimum of
+    ///         current free stake (respects post-creation slashes/unbonds) and historical free
+    ///         stake strictly before `createdAtBlock` (blocks JIT staking and $50 pre-park top-ups).
+    function effectiveStakeBefore(address arb, uint256 createdAtBlock) public view returns (uint256) {
+        uint64 since = _arbitrators[arb].stakedSinceBlock;
+        if (since == 0 || since >= createdAtBlock) return 0;
+        uint256 currentFree = freeStakeOf(arb);
+        if (currentFree == 0) return 0;
+        uint256 histFree = freeStakeBeforeBlock(arb, createdAtBlock);
+        return currentFree < histFree ? currentFree : histFree;
+    }
+
+    /// @notice v5 B (hardened): single arbitrator selection via Rendezvous / HRW hashing
+    ///         (`min keccak256(seed, c)` over all eligible candidates), or address(0).
+    ///         Uniform per eligible address given an unbiased seed and fixed eligible set;
+    ///         immune to list-order bias, `arbCount()` grinding, JIT staking, pre-park top-ups,
+    ///         and post-`drawBlock` selective top-up re-entry.
+    function drawEligible(
+        bytes32 seed,
+        uint256 dealAmount,
+        address buyer,
+        address seller,
+        uint256 createdAtBlock,
+        uint256 drawBlock
+    ) external view returns (address best) {
+        require(createdAtBlock > 0 && createdAtBlock <= block.number, "bad createdAtBlock");
+        require(drawBlock <= block.number, "bad drawBlock");
+        uint256 n = _arbList.length;
+        if (n == 0) return address(0);
+        uint256 minStakeReq = _minStakeRequired(dealAmount);
+        uint256 bestScore;
+        for (uint256 i = 0; i < n; i++) {
+            address c = _arbList[i];
+            if (!_drawable(c, minStakeReq, buyer, seller, address(0), createdAtBlock, drawBlock)) continue;
+            uint256 score = uint256(keccak256(abi.encode(seed, c)));
+            if (best == address(0) || score < bestScore || (score == bestScore && c < best)) {
+                best = c;
+                bestScore = score;
+            }
+        }
+    }
+
+    /// @notice Hardened 3-arbitrator panel draw via Rendezvous / HRW hashing: selects the 3 distinct
+    ///         eligible arbitrators with the lowest `keccak256(seed, c)` scores. Enforces strict
+    ///         pre-`createdAtBlock` AND pre-`drawBlock` historical free-stake checkpoints, eliminates
+    ///         contiguous-index clustering, and is invariant to `arbCount()` and `_arbList` order.
+    function drawPanel(
+        bytes32 seed,
+        uint256 dealAmount,
+        address buyer,
+        address seller,
+        address excludeArb,
+        uint256 createdAtBlock,
+        uint256 drawBlock
+    ) external view returns (address[3] memory panel, uint8 len) {
+        require(createdAtBlock > 0 && createdAtBlock <= block.number, "bad createdAtBlock");
+        require(drawBlock <= block.number, "bad drawBlock");
+        uint256 n = _arbList.length;
+        if (n == 0) return (panel, 0);
+        uint256 minStakeReq = _minStakeRequired(dealAmount);
+        uint256[3] memory bestScores;
+        for (uint256 i = 0; i < n; i++) {
+            address c = _arbList[i];
+            if (!_drawable(c, minStakeReq, buyer, seller, excludeArb, createdAtBlock, drawBlock)) continue;
+            uint256 score = uint256(keccak256(abi.encode(seed, c)));
+            if (len == 0) {
+                panel[0] = c;
+                bestScores[0] = score;
+                len = 1;
+            } else if (score < bestScores[0] || (score == bestScores[0] && c < panel[0])) {
+                panel[2] = panel[1];
+                bestScores[2] = bestScores[1];
+                panel[1] = panel[0];
+                bestScores[1] = bestScores[0];
+                panel[0] = c;
+                bestScores[0] = score;
+                if (len < 3) len++;
+            } else if (len < 2 || score < bestScores[1] || (score == bestScores[1] && c < panel[1])) {
+                panel[2] = panel[1];
+                bestScores[2] = bestScores[1];
+                panel[1] = c;
+                bestScores[1] = score;
+                if (len < 3) len++;
+            } else if (len < 3 || score < bestScores[2] || (score == bestScores[2] && c < panel[2])) {
+                panel[2] = c;
+                bestScores[2] = score;
+                if (len < 3) len++;
+            }
+        }
+    }
+
+    function _minStakeRequired(uint256 dealAmount) internal view returns (uint256) {
+        if (dealAmount == 0) return 1;
+        return (dealAmount - 1) / STAKE_MULTIPLE + 1;
+    }
+
+    function _drawable(
+        address c,
+        uint256 minStakeReq,
+        address buyer,
+        address seller,
+        address excludeArb,
+        uint256 createdAtBlock,
+        uint256 drawBlock
+    ) internal view returns (bool) {
+        if (c == buyer || c == seller || c == excludeArb) return false;
+        Arbitrator storage a = _arbitrators[c];
+        // Fast single-slot reject: staked strictly before deal creation AND total stake >= required.
+        uint64 since = a.stakedSinceBlock;
+        uint192 totalStake = a.stake;
+        if (since == 0 || since >= createdAtBlock || totalStake < minStakeReq) return false;
+        uint256 pending = a.pendingTotal;
+        if (totalStake <= pending || uint256(totalStake) - pending < minStakeReq) return false;
+        if (freeStakeBeforeBlock(c, createdAtBlock) < minStakeReq) return false;
+        // Also require eligibility strictly before `drawBlock` (blocks post-drawBlock selective top-up re-entry).
+        if (drawBlock > createdAtBlock && freeStakeBeforeBlock(c, drawBlock) < minStakeReq) return false;
+        return true;
     }
 
     function stakeOf(address arb) external view returns (uint256) {

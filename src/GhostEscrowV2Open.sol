@@ -92,6 +92,7 @@ contract GhostEscrowV2Open is ReentrancyGuard, EIP712 {
     uint256 public immutable arbitratorFee; // fixed; pre-paid by the dispute opener
     uint256 public immutable depositDeadline; // creation + depositTimeout (e.g. 72h)
     uint256 public immutable autoReleaseDelay; // per-deal, bounded below
+    uint256 public immutable createdAtBlock; // R5/R9: panel/arb draw anti-JIT anchor
 
     /// Above this deal value a 3-panel is REQUIRED at first ruling (C-2).
     uint256 public constant HIGH_VALUE_THRESHOLD = 25_000e6;
@@ -197,6 +198,7 @@ contract GhostEscrowV2Open is ReentrancyGuard, EIP712 {
         arbitratorFee = _arbitratorFee;
         depositDeadline = block.timestamp + _depositTimeout;
         autoReleaseDelay = _autoReleaseDelay;
+        createdAtBlock = block.number;
 
         state = State.Created;
     }

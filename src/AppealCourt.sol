@@ -13,6 +13,7 @@ interface IEscrowCourtHooks {
     function buyer() external view returns (address);
     function seller() external view returns (address);
     function dealAmount() external view returns (uint256);
+    function createdAtBlock() external view returns (uint256);
     function token() external view returns (address);
     function applyFirstRuling(
         address p0, address p1, address p2, uint256 buyerAmount, uint256 sellerAmount, bytes32 rationaleHash
@@ -38,12 +39,13 @@ interface IEscrowCourtHooks {
  * @dev C-1 randomness: a permissionless draw uses the hash of a FUTURE block
  *      (drawBlock = now + DRAW_DELAY). The blockhash is unknown at request time
  *      and un-stale at draw time (within the 256-block horizon); if the horizon
- *      is missed the draw re-arms. Panel selection is a deterministic
- *      index-walk over the registry's enumerable stake-ranked set, excluding
- *      both parties + the original arb and requiring higher stake than the
- *      original arb (proxy for higher tier) + deal-value eligibility. Residual:
- *      the proposer of drawBlock can bias one block; stake-sybil makes biasing
- *      toward chosen members costly. Chainlink VRF is a documented upgrade path.
+ *      is missed the draw re-arms. Panel selection delegates to the registry's
+ *      Rendezvous / HRW hashing (`drawPanel`), picking the 3 lowest-scoring
+ *      distinct candidates excluding both parties and `originalArb`, requiring
+ *      deal-value eligibility at current time AND strictly before both
+ *      `createdAtBlock` and `drawBlock` (historical free-stake checkpoints).
+ *      Residual: the proposer of drawBlock can bias one block; Chainlink VRF is
+ *      a documented upgrade path.
  *
  * @dev C-2 recursion cap (restated for Phase D sequential cases): any ruling
  *      is appealable AT MOST ONCE to a fresh higher 3-panel; an appeal-panel
@@ -190,7 +192,7 @@ contract AppealCourt is ReentrancyGuard {
         }
 
         bytes32 seed = keccak256(abi.encode(deal, blockhash(c.drawBlock)));
-        (address[3] memory panel, uint8 len) = _select(deal, seed, c.originalArb);
+        (address[3] memory panel, uint8 len) = _select(deal, seed, c.originalArb, c.drawBlock);
         require(len == PANEL_SIZE, "pool too small");
         c.panel = panel;
         c.panelLen = len;
@@ -201,40 +203,18 @@ contract AppealCourt is ReentrancyGuard {
         _tip(deal); // D4: a successful draw (never a re-arm) earns the tip
     }
 
-    /// @dev Deterministic index-walk over the registry arb set: candidates have
-    ///      stake > original arb (higher tier proxy), are deal-eligible, and are
-    ///      neither party nor the original arb. Distinct, N=3.
-    function _select(address deal, bytes32 seed, address excludeArb)
+    /// @dev Hardened Rendezvous / HRW panel draw delegated to the registry: selects the 3
+    ///      distinct eligible arbitrators with the lowest `keccak256(seed, arb)` scores,
+    ///      excluding both parties and `excludeArb` and enforcing strict pre-`createdAtBlock`
+    ///      and pre-`drawBlock` historical free-stake checkpoints (blocks JIT Sybil staking,
+    ///      pre-park top-ups, post-drawBlock re-entry, contiguous clustering, and `arbCount()` grinding).
+    function _select(address deal, bytes32 seed, address excludeArb, uint256 drawBlock)
         internal
         view
         returns (address[3] memory panel, uint8 len)
     {
-        uint256 n = registry.arbCount();
-        if (n == 0) return (panel, 0); // guard div-by-zero + empty pool
-        uint256 idx = uint256(seed) % n;
-        for (uint256 examined = 0; examined < n && len < PANEL_SIZE; examined++) {
-            address cand = registry.arbAt((idx + examined) % n);
-            if (_isCandidate(deal, cand, excludeArb) && !_inPanel(panel, len, cand)) {
-                panel[len] = cand;
-                len++;
-            }
-        }
-    }
-
-    /// @dev A panel candidate: not a party, not the excluded (original) arb,
-    ///      strictly higher stake than the original arb (higher-tier proxy), and
-    ///      deal-value-eligible. Extracted to keep _select's stack frame small.
-    function _isCandidate(address deal, address cand, address excludeArb) internal view returns (bool) {
-        if (cand == excludeArb) return false;
-        if (cand == IEscrowCourtHooks(deal).buyer() || cand == IEscrowCourtHooks(deal).seller()) return false;
-        // F4 (v5): no "strictly more stake than the excluded arb" gate — it made the top-staked arbitrator's
-        // rulings unappealable (no panel could ever seat).
-        return registry.isEligible(cand, IEscrowCourtHooks(deal).dealAmount());
-    }
-
-    function _inPanel(address[3] memory panel, uint8 len, address cand) internal pure returns (bool) {
-        for (uint8 i = 0; i < len; i++) if (panel[i] == cand) return true;
-        return false;
+        IEscrowCourtHooks h = IEscrowCourtHooks(deal);
+        return registry.drawPanel(seed, h.dealAmount(), h.buyer(), h.seller(), excludeArb, h.createdAtBlock(), drawBlock);
     }
 
     // ─── Voting (panel members) ──────────────────────────────────────────────

@@ -28,6 +28,7 @@ contract MockSequentialTemplate {
     address public seller;
     address public arbitrator;
     uint256 public dealAmount;
+    uint256 public createdAtBlock;
     bool private _initialized;
 
     uint256 public upholds;
@@ -55,6 +56,7 @@ contract MockSequentialTemplate {
         seller = _seller;
         arbitrator = _arbitrator;
         dealAmount = _dealAmount;
+        createdAtBlock = block.number;
     }
 
     /// Open an appeal case at the court for this deal (tranche N dispute).

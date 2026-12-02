@@ -76,6 +76,7 @@ abstract contract GhostTestBaseV2 is Test {
         token.approve(address(registry), amt);
         vm.prank(who);
         registry.stake(amt, pubkey);
+        vm.roll(block.number + 1); // R5: stakes count for deals created in strictly later blocks
     }
 
     function _stakeArbEligible() internal {

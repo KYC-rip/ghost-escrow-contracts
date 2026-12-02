@@ -464,7 +464,7 @@ contract GhostEscrowV2CImpl is ReentrancyGuard, EIP712 {
             return;
         }
         address arb = ARBITRATOR_REGISTRY.drawEligible(
-            keccak256(abi.encode(address(this), blockhash(drawBlock))), dealAmount, buyer, seller, createdAtBlock
+            keccak256(abi.encode(address(this), blockhash(drawBlock))), dealAmount, buyer, seller, createdAtBlock, drawBlock
         );
         require(arb != address(0), "no eligible arb");
         arbitrator = arb;
@@ -521,11 +521,10 @@ contract GhostEscrowV2CImpl is ReentrancyGuard, EIP712 {
 
     function appeal() external nonReentrant {
         require(state == State.RuledPendingAppeal, "not ruled-pending");
-        // High-value first-ruling PANEL decisions are FINAL (C-2, revised): a
-        // 3-panel is already the strongest first ruling; there is no appeal-of-
-        // panel. Only single-arbitrator rulings (dealAmount < threshold) are
-        // appealable — once — to a fresh panel.
-        require(dealAmount < HIGH_VALUE_THRESHOLD, "panel final");
+        // High-value and escalated first-ruling PANEL decisions are FINAL (C-2, revised): a
+        // 3-panel is already the strongest first ruling; there is no appeal-of-panel. Only
+        // single-arbitrator rulings (`ArbPhase.Seated`, `dealAmount < threshold`) are appealable.
+        require(dealAmount < HIGH_VALUE_THRESHOLD && arbPhase == ArbPhase.Seated, "panel final");
         require(rulingStage == 0, "already appealed");
         require(!appealed, "appealed");
         require(msg.sender == buyer || msg.sender == seller, "not party");

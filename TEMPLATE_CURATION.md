@@ -32,9 +32,12 @@ that append safe.
    wait SLA_DURATION, trigger the 10% slash) into scripted, near-zero-cost
    loss across many arbitrators — curation must exclude that shape outright.
 5. **Court-callback surface.** If the template uses appeals/panels it exposes
-   the court-expected selectors (`buyer()`, `seller()`, `dealAmount()`,
-   `token()`, `settleAppealUphold()`, `settleAppealOverturn(uint256,uint256)`)
-   with court-only auth on the settle callbacks, and opens a new case only
+   the court-expected `IEscrowCourtHooks` selectors (`buyer()`, `seller()`,
+   `dealAmount()`, `createdAtBlock()`, `token()`, `applyFirstRuling(...)`,
+   `settleAppealUphold()`, `settleAppealOverturn(uint256,uint256)`, and
+   `creditKeeperTip(address)`) with court-only auth on the settle/ruling
+   callbacks, sets `createdAtBlock` immutably to `block.number` inside
+   `initialize()` (never mutable or future-dated), and opens a new case only
    when no case is in flight (sequential-case contract, court `_request`).
 6. **No delegatecall out, no selfdestruct, no admin.** The template's clones
    hold user funds; the implementation must contain no delegatecall to

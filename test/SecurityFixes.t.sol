@@ -14,6 +14,7 @@ contract FakeDeal {
     address public buyer = address(0xB1);
     address public seller = address(0xB2);
     uint256 public dealAmount = 1e6;
+    uint256 public createdAtBlock = block.number;
 
     function token() external pure returns (address) {
         return address(0);
@@ -149,8 +150,8 @@ contract SecurityFixesTest is GhostTestBaseD {
 
     function test_F3_panelMembersLockedWhileCaseLive_releasedOnSettle() public {
         _stakeArbEligible();
+        _stakePanel(); // anti-JIT: panel candidates must be staked strictly before deal creation
         GhostEscrowV2CImpl e = _createStd(bytes32(uint256(107)));
-        _stakePanel(); // v5: staked after the deal, so only `arb` is drawable (panel seats still fine)
         _fundActive(e);
         _toDrawnAppeal(e);
         (address[3] memory panel, uint8 len) = court.panelOf(address(e));
@@ -169,8 +170,8 @@ contract SecurityFixesTest is GhostTestBaseD {
 
     function test_F3_panelReleasedOnDrawnDismiss() public {
         _stakeArbEligible();
+        _stakePanel(); // anti-JIT: panel candidates must be staked strictly before deal creation
         GhostEscrowV2CImpl e = _createStd(bytes32(uint256(108)));
-        _stakePanel(); // v5: staked after the deal, so only `arb` is drawable (panel seats still fine)
         _fundActive(e);
         _toDrawnAppeal(e);
         (address[3] memory panel,) = court.panelOf(address(e));
@@ -236,14 +237,15 @@ contract SecurityFixesTest is GhostTestBaseD {
 
     function test_F5_slashRetainsPot_escalatePaysPanel() public {
         _stakeArbEligible();
+        _stakePanel(); // anti-JIT: panel candidates must be staked strictly before deal creation
         GhostEscrowV2CImpl e = _createStd(bytes32(uint256(109)));
-        _stakePanel(); // v5: staked after the deal, so only `arb` is drawable (panel seats still fine)
         _fundActive(e);
         _openDispute(e);
+        address drawnArb = e.arbitrator();
         vm.warp(block.timestamp + SLA_DURATION + 1);
         e.slashForTimeout();
         assertEq(e.arbitratorFeePot(), ARB_FEE, "pot retained for the panel");
-        assertEq(e.timeoutSlashedArb(), arb);
+        assertEq(e.timeoutSlashedArb(), drawnArb);
 
         // The SELLER alone (buyer opened; assume buyer goes hostile) escalates.
         vm.prank(seller);

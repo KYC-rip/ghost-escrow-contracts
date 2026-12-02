@@ -286,8 +286,8 @@ contract V5Test is GhostTestBaseD {
 
     function test_tips_appealDismissCreditsCaller_beforeSettlement() public {
         _stakeArbEligible();
+        _stakePanel(); // anti-JIT: panel candidates must be staked strictly before deal creation
         GhostEscrowV2CImpl e = _deal(33);
-        _stakePanel(); // after the deal: only `arb` is drawable as arbitrator; the panel can still seat
         _toDrawnAppeal(e);
         vm.warp(block.timestamp + SLA_DURATION + 1); // panel never reached a majority
         uint256 feeBefore = token.balanceOf(feeRecipient);
@@ -396,10 +396,28 @@ contract V5Test is GhostTestBaseD {
 
     function test_F4_topStakedArbIsAppealable() public {
         _stake(arb, STAKE_FOR_AMOUNT * 10, "whale"); // highest stake in the pool
-        GhostEscrowV2CImpl e = _deal(60);
-        _stakePanel(); // lower stakes than `arb`, staked after the deal (not drawable as arbitrator)
-        uint256 bond = _toDrawnAppeal(e);
-        assertGt(bond, 0);
+        _stakePanel(); // lower stakes than `arb`, staked strictly before the deal (anti-JIT)
+        // Find a deal where the random draw seats the top-staked `arb`, then verify its ruling is appealable.
+        GhostEscrowV2CImpl e;
+        for (uint256 salt = 60; salt < 120; salt++) {
+            uint256 snap = vm.snapshotState();
+            e = _deal(salt);
+            _openDispute(e);
+            if (e.arbitrator() == arb) break;
+            vm.revertToState(snap);
+        }
+        assertEq(e.arbitrator(), arb, "must test top-staked arb");
+        vm.prank(arb);
+        e.rule(0, AMOUNT, keccak256("ruling"));
+        uint256 bond = (AMOUNT * e.APPEAL_BOND_BPS()) / 10000;
+        _fund(buyer, bond);
+        vm.prank(buyer);
+        token.approve(address(e), bond);
+        vm.prank(buyer);
+        e.appeal();
+        (,,,,,, uint256 drawBlock,) = court.caseOf(address(e));
+        vm.roll(drawBlock + 1);
+        court.drawPanel(address(e));
         (, uint8 len) = court.panelOf(address(e));
         assertEq(uint256(len), 3, "a panel seats even though every candidate has less stake than the arbitrator");
     }

@@ -211,10 +211,11 @@ contract PhaseDLifecycleTest is GhostTestBaseD {
 
     function test_clone_appeal_uphold_bondToPanel() public {
         _stakeArbEligible();
+        _stakePanel(); // anti-JIT: panel candidates must be staked strictly before deal creation
         GhostEscrowV2CImpl e = _createStd(bytes32(uint256(22)));
-        _stakePanel(); // v5: after the deal, so only `arb` is drawable
         _fundActive(e);
         uint256 bond = _toDrawnAppeal(e);
+        address drawnArb = e.arbitrator();
         (address[3] memory panel, uint8 len) = court.panelOf(address(e));
         assertEq(len, 3);
         // 2/3 vote the EXACT original split → uphold.
@@ -226,19 +227,20 @@ contract PhaseDLifecycleTest is GhostTestBaseD {
         assertTrue(_settled(e));
         // bond split to panel, dust to member 0
         assertEq(token.balanceOf(panel[0]) - p1Before, bond / 3 + (bond - (bond / 3) * 3));
-        // seller got the ruled amount minus fee; arb kept the fee pot
+        // seller got the ruled amount minus fee; drawn arb kept the fee pot
         assertEq(token.balanceOf(seller), AMOUNT - (AMOUNT * FEE_BPS) / 10000);
-        assertEq(token.balanceOf(arb), ARB_FEE);
+        assertEq(token.balanceOf(drawnArb), ARB_FEE);
     }
 
     function test_clone_appeal_overturn_slashAndMakeWhole() public {
         _stakeArbEligible();
+        _stakePanel(); // anti-JIT: panel candidates must be staked strictly before deal creation
         GhostEscrowV2CImpl e = _createStd(bytes32(uint256(23)));
-        _stakePanel(); // v5: after the deal, so only `arb` is drawable
         _fundActive(e);
         uint256 bond = _toDrawnAppeal(e);
+        address drawnArb = e.arbitrator();
         (address[3] memory panel,) = court.panelOf(address(e));
-        uint256 arbStakeBefore = registry.stakeOf(arb);
+        uint256 arbStakeBefore = registry.stakeOf(drawnArb);
         uint256 buyerBefore = token.balanceOf(buyer);
         // 2/3 vote a DIFFERENT split (all to buyer) → overturn.
         vm.prank(panel[0]);
@@ -247,7 +249,7 @@ contract PhaseDLifecycleTest is GhostTestBaseD {
         court.vote(address(e), AMOUNT, 0, keccak256("o2"));
         assertTrue(_settled(e));
         // original arb slashed 50%
-        assertEq(registry.stakeOf(arb), arbStakeBefore - (arbStakeBefore * OVERTURN_SLASH_BPS) / 10000);
+        assertEq(registry.stakeOf(drawnArb), arbStakeBefore - (arbStakeBefore * OVERTURN_SLASH_BPS) / 10000);
         // appellant (buyer): ruled amount minus fee + bond refund + fee pot
         uint256 expected = (AMOUNT - (AMOUNT * FEE_BPS) / 10000) + bond + ARB_FEE;
         assertEq(token.balanceOf(buyer) - buyerBefore, expected);
