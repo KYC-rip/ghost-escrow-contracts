@@ -74,9 +74,9 @@ that append safe.
   the implementation address + codehash + source ref when the
   `TemplateAdded` tx lands.
 
-## Registered templates
+## Registered templates (Ethereum Mainnet v5.2 — Factory `0x000000D0c13fe25337697704A8a92fD854E8FAc7`)
 
-| Template | Implementation | Codehash | Review | Registered |
-|----------|----------------|----------|--------|------------|
-| GhostEscrowV2CImpl (standard) | (per deployments-v3.json) | (record at deploy) | Phase D review | (pending) |
-| GhostEscrowV2OpenCImpl (open/claim-link) | (per deployments-v3.json) | (record at deploy) | Phase D review | (pending) |
+| Template | Implementation | Runtime Codehash | Review | Registered |
+|----------|----------------|------------------|--------|------------|
+| `GhostEscrowV2CImpl` (standard) | `0x0000006Fa0dB6f1706d236B2a18a594dECB7deA1` | `0xc0de316f883fc76008a90006483535673873638f539d894c4c00a1b63f1bf9b8` | v5.2 pre-prod audit (349/349 tests) | Block `26706613` (2026-12-25, genesis) |
+| `GhostEscrowV2OpenCImpl` (open/claim-link) | `0x0000004E500A57fE572e914E4BB4a88cC4f4dEa1` | `0x7986450928bc00bfa72a214ce69f3fda5d4f607550eb37167ea0034b827420d7` | v5.2 pre-prod audit (349/349 tests) | Block `26706613` (2026-12-25, genesis) |

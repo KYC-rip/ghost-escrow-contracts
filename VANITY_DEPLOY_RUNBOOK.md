@@ -1,11 +1,10 @@
 # Ghost Escrow v2 — vanity CREATE3 deploy runbook
 
 Operationalizes `script/DeployV.s.sol` with the **final** ground salts in
-`vanity-salts.json` (grinder complete 2026-09-02; derivation re-verified).
+`vanity-salts.json` (grinder complete 2026-09-02; **live on Ethereum Mainnet as v5.2 at blocks `26706608`–`26706615`**).
 This runbook is the *how*; the *whether/when* gates live in
 `plans/ghost-escrow-mainnet-launch-checklist.md` and key custody in
-`plans/ghost-escrow-ops-manual.md §D`. Do not deploy mainnet until the checklist
-gates (chain, economics constants, 3 fresh keys, ≥4 arbitrators) are all met.
+`plans/ghost-escrow-ops-manual.md §D`.
 
 ## The addresses you are buying
 
@@ -61,13 +60,13 @@ export OPS=0x4d0E5F0f2B6Fbd35E0850dBC7747306AF9Ba7D5B   # asserts key == namespa
 export EXPECTED_CHAIN_ID=<chain-id>
 export ACTIVATION_DELAY=172800                           # 48h template timelock
 
-# --- economics (launch-checklist §3; example values — confirm before mainnet) ---
-export STAKING_TOKEN=0x…        # chain's canonical USDC
-export FEE_RECIPIENT=0x…        # fresh, hardware-backed, never KYC-linked
-export CURATOR=0x…              # fresh offline key (mainnet); ops manual §D
-export PLATFORM_FEE_BPS=150
-export MIN_STAKE=50000000                 # 50 USDC (6dp)
-export HIGH_VALUE_THRESHOLD=25000000000   # 25,000 USDC
+# --- economics (shipped Ethereum Mainnet v5.2 profile) ---
+export STAKING_TOKEN=0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
+export FEE_RECIPIENT=0xE6a10d17640d1C1Cb7e2723Ad134482957BE12d4
+export CURATOR=0x8aaafbDb70d4488bc80517B2B3397Cb2DE9Fe025
+export PLATFORM_FEE_BPS=50                # 0.5%
+export MIN_STAKE=250000000                # 250 USDC (6dp)
+export HIGH_VALUE_THRESHOLD=100000000000  # 100,000 USDC
 
 # --- salts (verbatim from vanity-salts.json) ---
 export SALT_REGISTRY=0x023100000000000000000000000000000000000000000000b3b7588212000000
@@ -83,21 +82,38 @@ forge script script/DeployV.s.sol:DeployV --rpc-url <chain> --private-key $OPS_K
 ```
 
 `DeployV` self-checks: factory codehash, each predicted address's suffix, `ops ==
-OPS`, and post-deploy that registry/factory/court are bound and `registry.deployer
-== ops`. On success it writes `deployments-vanity.json`.
+OPS`, Mainnet safety floors (`activationDelay >= 48h`, `curator != ops`, isolated
+`feeRecipient`, `minStake >= $250`), and post-deploy that registry/factory/court
+are bound, `registry.deployer == ops`, and both genesis templates (`stdImpl`,
+`openImpl`) are active immediately (`listed == true && activatesAt <= block.timestamp`).
+On success it writes `deployments-vanity.json`.
 
-If `CURATOR != OPS` (mainnet two-key flow), templates are **not** registered by
-`DeployV` — run step 2 with the curator key. If `CURATOR == OPS` (testnet
-rehearsal) they are inlined and step 2 is skipped.
+> **v5.2 Genesis Templates Note:** `DeployV` deploys `stdImpl` and `openImpl`
+> (referencing `pFac`) *before* `EscrowCloneFactory` and passes `[stdImpl, openImpl]`
+> as `_initialTemplates` to the factory constructor. Genesis templates therefore
+> activate at the deploy block without weakening `activationDelay = 48h` on any
+> subsequent post-launch `addTemplate` call.
 
-## Step 2 — register templates (curator key, mainnet only)
+## Step 2 — post-launch template upgrades (`AddTemplates` / `RenounceCurator`)
+
+Use `AddTemplates` **only** when appending a *new* post-genesis template implementation
+with the `CURATOR` key (starts the `48h` `activationDelay` timelock on Mainnet):
 
 ```bash
-FACTORY=0x000000d0c13fe25337697704a8a92fd854e8fac7 \
-STD_IMPL=0x0000006fa0db6f1706d236b2a18a594decb7dea1 \
-OPEN_IMPL=0x0000004e500a57fe572e914e4bb4a88cc4f4dea1 \
+FACTORY=0x000000D0c13fe25337697704A8a92fD854E8FAc7 \
+STD_IMPL=0x… \
+OPEN_IMPL=0x… \
 EXPECTED_CHAIN_ID=<chain-id> \
   forge script script/DeployV.s.sol:AddTemplates --rpc-url <chain> \
+  --private-key $CURATOR_KEY --broadcast
+```
+
+To permanently freeze a factory's template list (used on `2026-12-25` at block `26706595`
+to retire the pre-production v5.1 canary factory `0xa5882b01f89ADD8dC948b61178b3B9F1e6827F5c`):
+
+```bash
+FACTORY=0x… EXPECTED_CHAIN_ID=<chain-id> \
+  forge script script/DeployV.s.sol:RenounceCurator --rpc-url <chain> \
   --private-key $CURATOR_KEY --broadcast
 ```
 
