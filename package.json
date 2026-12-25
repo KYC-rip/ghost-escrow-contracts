@@ -6,12 +6,13 @@
   "license": "MIT",
   "scripts": {
     "build": "forge build",
+    "sizes": "forge build --sizes --skip src/EscrowFactoryV2.sol --skip 'test/**' --skip 'script/**'",
     "test": "forge test",
     "test:verbose": "forge test -vvv",
     "fmt": "forge fmt",
     "snapshot": "forge snapshot",
-    "export:abi": "forge inspect src/GhostEscrow.sol:GhostEscrow abi --json > abi/GhostEscrow.json && forge inspect src/EscrowFactory.sol:EscrowFactory abi --json > abi/EscrowFactory.json",
-    "deploy:testnet": "forge script script/Deploy.s.sol --rpc-url $RPC_URL --private-key $PRIVATE_KEY --broadcast"
+    "export:abi": "forge inspect src/GhostEscrow.sol:GhostEscrow abi --json > abi/GhostEscrow.json && forge inspect src/EscrowFactory.sol:EscrowFactory abi --json > abi/EscrowFactory.json && forge inspect src/ArbitratorRegistry.sol:ArbitratorRegistry abi --json > abi/ArbitratorRegistry.json && forge inspect src/EscrowCloneFactory.sol:EscrowCloneFactory abi --json > abi/EscrowCloneFactory.json && forge inspect src/AppealCourt.sol:AppealCourt abi --json > abi/AppealCourt.json && forge inspect src/GhostEscrowV2CImpl.sol:GhostEscrowV2CImpl abi --json > abi/GhostEscrowV2CImpl.json && forge inspect src/GhostEscrowV2OpenCImpl.sol:GhostEscrowV2OpenCImpl abi --json > abi/GhostEscrowV2OpenCImpl.json",
+    "deploy:testnet": "forge script script/DeployD.s.sol --rpc-url $RPC_URL --private-key $PRIVATE_KEY --broadcast"
   },
   "dependencies": {
     "@openzeppelin/contracts": "5.3.0"

@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import {Test} from "forge-std/Test.sol";
 import {GhostTestBaseD} from "../utils/GhostTestBaseD.sol";
+import {GhostEscrowBase} from "../../src/GhostEscrowBase.sol";
 import {GhostEscrowV2CImpl} from "../../src/GhostEscrowV2CImpl.sol";
 import {ArbitratorRegistry} from "../../src/ArbitratorRegistry.sol";
 import {AppealCourt} from "../../src/AppealCourt.sol";
@@ -258,7 +259,7 @@ contract DisputeInvariantTest is GhostTestBaseD {
         assertTrue(hvActive, "high-value dispute opened a first-panel case");
 
         handler.fund(0);
-        assertEq(uint256(dealArr[0].state()), uint256(GhostEscrowV2CImpl.State.Active));
+        assertEq(uint256(dealArr[0].state()), uint256(GhostEscrowBase.State.Active));
         handler.dispute(0);
         (bool assigned,,,,) = registry.assignmentOf(address(dealArr[0]));
         assertFalse(assigned, "v5: no assignment until the random draw");
@@ -279,7 +280,8 @@ contract DisputeInvariantTest is GhostTestBaseD {
         handler.vote(0, 1_000e6, false);
         (,,, bool settled,,,,) = court.caseOf(address(dealArr[0]));
         assertTrue(settled, "panel majority settled the case");
-        assertEq(uint256(dealArr[0].state()), uint256(GhostEscrowV2CImpl.State.RuledPendingAppeal));
+        // v5.2 L-01: escalated 3-panel rulings are final and settle immediately to Completed.
+        assertEq(uint256(dealArr[0].state()), uint256(GhostEscrowBase.State.Completed));
         invariant_openCasesExactlyBalanced();
         invariant_assignmentImpliesRulable();
         invariant_registrySolvent();
@@ -313,7 +315,7 @@ contract DisputeInvariantTest is GhostTestBaseD {
             if (!assigned) continue;
             // F1 (v5): the case stays open through the appeal window, so RuledPendingAppeal is legitimate too.
             assertTrue(
-                e.state() == GhostEscrowV2CImpl.State.Disputed || e.state() == GhostEscrowV2CImpl.State.RuledPendingAppeal,
+                e.state() == GhostEscrowBase.State.Disputed || e.state() == GhostEscrowBase.State.RuledPendingAppeal,
                 "assignment outside Disputed/RuledPendingAppeal"
             );
             assertLt(e.dealAmount(), e.HIGH_VALUE_THRESHOLD(), "assignment on a panel-required deal");

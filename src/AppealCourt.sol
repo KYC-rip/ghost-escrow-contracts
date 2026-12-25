@@ -6,9 +6,7 @@ import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import {ArbitratorRegistry} from "./ArbitratorRegistry.sol";
 
-/// @dev F8: the exact surface the court needs from ANY escrow template. Future
-///      templates implement this instead of matching GhostEscrowV2's full ABI;
-///      the compile-time coupling to one template is gone.
+/// @dev F8 / v5.2: the exact surface the court needs from ANY escrow template.
 interface IEscrowCourtHooks {
     function buyer() external view returns (address);
     function seller() external view returns (address);
@@ -19,49 +17,42 @@ interface IEscrowCourtHooks {
         address p0, address p1, address p2, uint256 buyerAmount, uint256 sellerAmount, bytes32 rationaleHash
     ) external;
     function settleAppealUphold() external;
-    function settleAppealOverturn(uint256 buyerAmount, uint256 sellerAmount) external;
+    function settleAppealOverturn(
+        uint256 buyerAmount, uint256 sellerAmount, bytes32 rationaleHash, bool slashArb
+    ) external;
     /// v5 D4: credit the keeper tip to whoever made a successful drawPanel / dismiss call.
     function creditKeeperTip(address keeper) external;
 }
 
 /**
- * @title AppealCourt — Arbitrator Model v2 Phase C
- * @notice Ownerless, immutable, no admin, no drain. Hosts high-value first-
- *         ruling panels and appeal panels. Holds appeal bonds (and, transiently,
- *         overturn-slash proceeds) and distributes them only per the mechanism:
- *         - panel majority (2/3) upholds the ruling → appellant loses the bond
- *           (to the panel); original ruling stands.
- *         - panel majority overturns → the original arb/panel is slashed (via
- *           the registry, OVERTURN_SLASH_BPS), the escrow re-settles per the
- *           panel split, the appellant is made whole (bond + arb fee), and the
- *           slash remainder goes to the panel. Protocol takes 0.
- *
- * @dev C-1 randomness: a permissionless draw uses the hash of a FUTURE block
- *      (drawBlock = now + DRAW_DELAY). The blockhash is unknown at request time
- *      and un-stale at draw time (within the 256-block horizon); if the horizon
- *      is missed the draw re-arms. Panel selection delegates to the registry's
- *      Rendezvous / HRW hashing (`drawPanel`), picking the 3 lowest-scoring
- *      distinct candidates excluding both parties and `originalArb`, requiring
- *      deal-value eligibility at current time AND strictly before both
- *      `createdAtBlock` and `drawBlock` (historical free-stake checkpoints).
- *      Residual: the proposer of drawBlock can bias one block; Chainlink VRF is
- *      a documented upgrade path.
- *
- * @dev C-2 recursion cap (restated for Phase D sequential cases): any ruling
- *      is appealable AT MOST ONCE to a fresh higher 3-panel; an appeal-panel
- *      ruling is FINAL — max two draws per CASE. A deal may host N SEQUENTIAL
- *      cases (milestone-style templates dispute tranche by tranche), but a new
- *      case can only open once the prior one is TERMINAL (settled/dismissed),
- *      and the slot is fully deleted between cases so no state bleeds. For the
- *      single-dispute templates (v2, v2-open) the per-deal behavior is
- *      unchanged: their escrow-side appeal flags allow at most one appeal, so
- *      such deals still see at most two draws over their lifetime.
+ * @title AppealCourt — Arbitrator Model v2 (v5.2 hardened)
+ * @notice Ownerless, immutable, no admin, no drain. Hosts high-value / escalated
+ *         first-ruling panels and appeal panels. Holds appeal bonds (and,
+ *         transiently, overturn-slash proceeds) and distributes them per the
+ *         incentive-compatible mechanism:
+ *         - panel majority (2/3) upholds the exact ruling → appellant forfeits
+ *           the bond to the panel; original ruling stands.
+ *         - panel majority shifts the ruling by >= OVERTURN_THRESHOLD_BPS (10%
+ *           of dealAmount) IN FAVOR OF THE APPELLANT (`challenger`) → the
+ *           original arb is slashed on their deal-tier stake (`slashOnOverturn`),
+ *           the escrow re-settles per the panel split + rationale, the appellant's
+ *           bond is refunded in full, and slash proceeds go to the panel.
+ *         - panel majority shifts the ruling by < 10% of dealAmount OR makes the
+ *           appellant worse off → the escrow settles per the panel's split +
+ *           rationale, the original arb is NOT slashed (keeps their fee), and
+ *           the appellant's bond goes to the panel (eliminating 1-wei slash
+ *           bounties and perverse losing-appeal bond refunds, H-03).
  */
 contract AppealCourt is ReentrancyGuard {
     using SafeERC20 for IERC20;
 
     uint256 public constant DRAW_DELAY = 4;
     uint256 public constant PANEL_SIZE = 3;
+    /// v5.2 M-02: cap horizon misses on panel draws (matching GhostEscrow's MAX_REARMS).
+    uint8 public constant MAX_REARMS = 2;
+    /// v5.2 H-03: minimum directional gain (in bps of dealAmount) in the appellant's favor
+    /// required to trigger an overturn slash and refund the appellant's bond.
+    uint256 public constant OVERTURN_THRESHOLD_BPS = 1000;
 
     ArbitratorRegistry public immutable registry;
     IERC20 public immutable STAKING_TOKEN;
@@ -70,15 +61,17 @@ contract AppealCourt is ReentrancyGuard {
 
     struct Case {
         bool active;
-        bool isAppeal; // false = high-value first-ruling panel
+        bool isAppeal; // false = high-value / escalated first-ruling panel
         uint8 stage; // 0 = first ruling, 1 = appeal panel (FINAL)
-        address originalArb; // arb whose ruling is challenged (single-arb appeals)
-        address[3] challengedArbs; // who gets slashed on overturn (len 1 or 3)
+        address originalArb; // arb whose ruling is challenged (single-arb appeals) / excluded arb
+        address[3] challengedArbs; // who gets slashed on overturn (len 1)
         uint8 challengedLen;
         address challenger; // appellant (appeals) / 0 (first-ruling)
         uint256 bond; // appeal bond (0 for first-ruling)
         uint256 drawBlock; // C-1 future block
         uint256 requestedAt; // request timestamp — not-drawn (pool-too-small) timeout anchor
+        uint8 rearms; // v5.2 M-02: missed-horizon re-arm counter
+        bool exhausted; // v5.2 M-02: true after MAX_REARMS+1 horizon misses (immediately dismissable)
         bool drawn;
         address[3] panel;
         uint8 panelLen;
@@ -99,11 +92,11 @@ contract AppealCourt is ReentrancyGuard {
         uint256 slashedForPanel; // overturn: slash proceeds destined for the panel
     }
 
-    // Internal, NOT public: an auto-generated getter would return all 19
-    // non-array Case fields at once → stack-too-deep. Targeted views below.
     mapping(address => Case) internal cases; // by deal (escrow) address
 
     event PanelRequested(address indexed deal, bool isAppeal, uint256 drawBlock);
+    event PanelExhausted(address indexed deal);
+    event PanelCancelled(address indexed deal, bool wasDrawn);
     event PanelDrawn(address indexed deal, address[3] panel);
     event PanelVoted(address indexed deal, address member, uint256 buyerAmount, uint256 sellerAmount);
     event AppealResolved(address indexed deal, Outcome outcome, uint256 panelPayout, uint256 appellantRefund);
@@ -112,8 +105,6 @@ contract AppealCourt is ReentrancyGuard {
     event OwedWithdrawn(address indexed to, uint256 amount);
 
     /// v5 F3/R3: panel pay / bond refunds a recipient couldn't receive (token blocklist); pull via withdrawOwed.
-    /// Audit note: these balances sit OUTSIDE each escrow's solvency invariant — the court must always hold
-    /// sum(owed) of the staking token (it only ever credits owed from tokens it holds at that moment).
     mapping(address => uint256) public owed;
 
     constructor(ArbitratorRegistry _registry) {
@@ -124,15 +115,14 @@ contract AppealCourt is ReentrancyGuard {
 
     // ─── Panel request (called by the escrow) ────────────────────────────────
 
-    /// @notice High-value first-ruling panel (C-2): openDispute on a
-    ///         dealAmount >= HIGH_VALUE_THRESHOLD calls this. No bond.
+    /// @notice High-value / escalated first-ruling panel (C-2). No bond.
     function prepareFirstPanel(address deal, address arb) external {
         require(msg.sender == deal, "deal != escrow");
         _requireEscrow(deal); // F2: only factory-deployed clones open cases
         _request(deal, false, arb, address(0), 0);
     }
 
-    /// @notice Appeal: escrow.appeal() transfers the 20% bond here and calls
+    /// @notice Appeal: escrow.appeal() transfers the appeal bond here and calls
     ///         this with the ruling being challenged.
     function onAppeal(
         address deal,
@@ -149,20 +139,33 @@ contract AppealCourt is ReentrancyGuard {
         Case storage c = cases[deal];
         c.origBuyer = origBuyer;
         c.origSeller = origSeller;
-        // challenged arb: the single arb who ruled (first-panel overturns set
-        // challengedArbs at applyFirstRuling — see below).
         c.challengedArbs[0] = originalArb;
         c.challengedLen = 1;
     }
 
+    /// @notice v5.2 H-04: called by the escrow when buyer & seller mutually settle
+    ///         (`release` / `refund` / `mutualSplit`) while a first-ruling panel case is active.
+    ///         Unlocks seated panelists' `openCases` and `lockedStake` immediately and returns
+    ///         whether a panel was already drawn so the escrow can pay their fee pot.
+    function cancelFirstPanel(address deal)
+        external
+        nonReentrant
+        returns (bool wasDrawn, address[3] memory panel)
+    {
+        require(msg.sender == deal, "deal != escrow");
+        _requireEscrow(deal);
+        Case storage c = cases[deal];
+        if (!c.active || c.isAppeal) return (false, panel);
+        wasDrawn = c.drawn;
+        panel = c.panel;
+        c.settled = true;
+        c.active = false;
+        _clearPanel(c);
+        emit PanelCancelled(deal, wasDrawn);
+    }
+
     function _request(address deal, bool isAppeal, address arb, address challenger, uint256 bond) internal {
         Case storage c = cases[deal];
-        // Sequential cases (Phase D / D-REV-1): a new case may open ONLY when no
-        // case is in flight. `active` is cleared exactly when a case turns
-        // terminal (settle/dismiss set settled=true, active=false together), so
-        // !active means the slot is either virgin or terminal. A terminal slot —
-        // drawn or not — is fully deleted (delete zeroes every field, panel/vote
-        // arrays included) so nothing bleeds into the next case.
         require(!c.active, "case in flight");
         if (c.settled) delete cases[deal];
         c = cases[deal];
@@ -179,20 +182,27 @@ contract AppealCourt is ReentrancyGuard {
     // ─── C-1 panel draw (permissionless) ─────────────────────────────────────
 
     /// @notice Permissionless draw: after drawBlock, seed from its blockhash
-    ///         (unbiased, unknown at request time, within the 256-block
-    ///         horizon). Missed the horizon → re-arm and return (anyone retries).
+    ///         (within the 256-block horizon). Missed the horizon → re-arm at
+    ///         most MAX_REARMS times; beyond that mark exhausted (v5.2 M-02).
     function drawPanel(address deal) external nonReentrant {
         Case storage c = cases[deal];
-        require(c.active && !c.drawn, "not drawable");
+        require(c.active && !c.drawn && !c.exhausted, "not drawable");
         require(block.number > c.drawBlock, "too early");
         if (block.number - c.drawBlock > 256) {
+            if (c.rearms >= MAX_REARMS) {
+                c.exhausted = true;
+                emit PanelExhausted(deal);
+                return;
+            }
+            c.rearms++;
             c.drawBlock = block.number + DRAW_DELAY; // re-arm
             emit PanelRequested(deal, c.isAppeal, c.drawBlock);
             return;
         }
 
         bytes32 seed = keccak256(abi.encode(deal, blockhash(c.drawBlock)));
-        (address[3] memory panel, uint8 len) = _select(deal, seed, c.originalArb, c.drawBlock);
+        uint256 dealAmt = IEscrowCourtHooks(deal).dealAmount();
+        (address[3] memory panel, uint8 len) = _select(deal, dealAmt, seed, c.originalArb, c.drawBlock);
         require(len == PANEL_SIZE, "pool too small");
         c.panel = panel;
         c.panelLen = len;
@@ -203,18 +213,13 @@ contract AppealCourt is ReentrancyGuard {
         _tip(deal); // D4: a successful draw (never a re-arm) earns the tip
     }
 
-    /// @dev Hardened Rendezvous / HRW panel draw delegated to the registry: selects the 3
-    ///      distinct eligible arbitrators with the lowest `keccak256(seed, arb)` scores,
-    ///      excluding both parties and `excludeArb` and enforcing strict pre-`createdAtBlock`
-    ///      and pre-`drawBlock` historical free-stake checkpoints (blocks JIT Sybil staking,
-    ///      pre-park top-ups, post-drawBlock re-entry, contiguous clustering, and `arbCount()` grinding).
-    function _select(address deal, bytes32 seed, address excludeArb, uint256 drawBlock)
+    function _select(address deal, uint256 dealAmt, bytes32 seed, address excludeArb, uint256 drawBlock)
         internal
         view
         returns (address[3] memory panel, uint8 len)
     {
         IEscrowCourtHooks h = IEscrowCourtHooks(deal);
-        return registry.drawPanel(seed, h.dealAmount(), h.buyer(), h.seller(), excludeArb, h.createdAtBlock(), drawBlock);
+        return registry.drawPanel(seed, dealAmt, h.buyer(), h.seller(), excludeArb, h.createdAtBlock(), drawBlock);
     }
 
     // ─── Voting (panel members) ──────────────────────────────────────────────
@@ -222,7 +227,7 @@ contract AppealCourt is ReentrancyGuard {
     function vote(address deal, uint256 buyerAmount, uint256 sellerAmount, bytes32 rationaleHash) external nonReentrant {
         Case storage c = cases[deal];
         require(c.active && c.drawn && !c.settled, "not votable");
-        _requireEscrow(deal); // F2 defense in depth (pre-fix or poisoned state)
+        _requireEscrow(deal); // F2 defense in depth
         require(_isMember(c, msg.sender), "not member");
         require(buyerAmount + sellerAmount == IEscrowCourtHooks(deal).dealAmount(), "sum != dealAmount");
 
@@ -261,49 +266,76 @@ contract AppealCourt is ReentrancyGuard {
         return (0, 0, false);
     }
 
-    /// @dev Split into first-panel vs appeal to keep each stack frame small
-    ///      (non-via-ir stack budget). Effects (settled/active) are set before the
-    ///      external escrow/registry calls (CEI); vote()/dismiss() are nonReentrant.
     function _settle(Case storage c, address deal, uint256 b, uint256 s, bytes32 rationale) internal {
         c.settled = true;
         c.active = false;
+        c.rulingBuyer = b;
+        c.rulingSeller = s;
+        c.rulingRationale = rationale;
         _clearPanel(c); // F3: case terminal — release the members
         if (c.isAppeal) {
-            _settleAppeal(c, deal, b, s);
+            _settleAppeal(c, deal, b, s, rationale);
         } else {
-            _settleFirstPanel(deal, c, b, s, rationale); // escrow pays the panel from the fee pot
-            emit AppealResolved(deal, Outcome.Uphold, 0, 0);
+            _settleFirstPanel(deal, c, b, s, rationale);
+            emit FirstRulingApplied(deal); // v5.2 L-01
         }
     }
 
-    /// @dev B6: appeal BONDS are held in the DEAL token; overturn SLASH proceeds
-    ///      are in STAKING_TOKEN (USDC). Pay each in its own token.
-    function _settleAppeal(Case storage c, address deal, uint256 b, uint256 s) internal {
-        IERC20 dealToken = IERC20(IEscrowCourtHooks(deal).token());
+    /// @dev B6 + v5.2 H-03 / L-02: enforces directional materiality before slashing
+    ///      `originalArb` or refunding `challenger`'s bond, and forwards `rationale`.
+    function _settleAppeal(Case storage c, address deal, uint256 b, uint256 s, bytes32 rationale) internal {
+        IEscrowCourtHooks hooks = IEscrowCourtHooks(deal);
+        IERC20 dealToken = IERC20(hooks.token());
         if (b == c.origBuyer && s == c.origSeller) {
-            _settleUphold(deal, c); // original ruling stands; bond → panel (deal token)
+            _settleUphold(deal); // original ruling stands; bond → panel (deal token)
             if (c.bond > 0) _payPanel(c, dealToken, c.bond);
             emit AppealResolved(deal, Outcome.Uphold, c.bond, 0);
+            return;
+        }
+
+        uint256 dealAmt = hooks.dealAmount();
+        uint256 minGain = (dealAmt * OVERTURN_THRESHOLD_BPS) / 10_000;
+        if (minGain == 0) minGain = 1;
+        uint256 gain;
+        if (c.challenger == hooks.buyer()) {
+            gain = b > c.origBuyer ? b - c.origBuyer : 0;
         } else {
-            _settleOverturn(deal, c, b, s); // slash (USDC → court) + escrow re-settles
+            gain = s > c.origSeller ? s - c.origSeller : 0;
+        }
+
+        if (gain >= minGain) {
+            _settleOverturn(deal, c, dealAmt, b, s, rationale);
             uint256 payout = c.slashedForPanel;
             if (payout > 0) _payPanel(c, STAKING_TOKEN, payout); // slash → panel (USDC)
-            if (c.bond > 0 && c.challenger != address(0)) _payOrOwe(dealToken, c.challenger, c.bond); // bond refund (deal token)
+            if (c.bond > 0 && c.challenger != address(0)) _payOrOwe(dealToken, c.challenger, c.bond); // bond refund
             emit AppealResolved(deal, Outcome.Overturn, payout, c.bond);
+        } else {
+            // Immaterial (<10%) shift or ruling worse for the appellant: apply the panel's split
+            // and rationale, do NOT slash originalArb, and forfeit appellant's bond to the panel.
+            hooks.settleAppealOverturn(b, s, rationale, false);
+            if (c.bond > 0) _payPanel(c, dealToken, c.bond);
+            emit AppealResolved(deal, Outcome.Uphold, c.bond, 0);
         }
     }
 
-    function _settleUphold(address deal, Case storage c) internal {
+    function _settleUphold(address deal) internal {
         IEscrowCourtHooks(deal).settleAppealUphold();
     }
 
-    function _settleOverturn(address deal, Case storage c, uint256 b, uint256 s) internal {
+    function _settleOverturn(
+        address deal,
+        Case storage c,
+        uint256 dealAmt,
+        uint256 b,
+        uint256 s,
+        bytes32 rationale
+    ) internal {
         uint256 total;
         for (uint8 i = 0; i < c.challengedLen; i++) {
-            total += registry.slashOnOverturn(c.challengedArbs[i]);
+            total += registry.slashOnOverturn(c.challengedArbs[i], dealAmt);
         }
         c.slashedForPanel = total;
-        IEscrowCourtHooks(deal).settleAppealOverturn(b, s);
+        IEscrowCourtHooks(deal).settleAppealOverturn(b, s, rationale, true);
     }
 
     function _settleFirstPanel(address deal, Case storage c, uint256 b, uint256 s, bytes32 rationale) internal {
@@ -319,14 +351,12 @@ contract AppealCourt is ReentrancyGuard {
         if (c.panelLen > 2) _payOrOwe(tkn, c.panel[2], third);
     }
 
-    /// @dev D4: best effort — a template without the hook (pre-v5) or a reverting tip must never block a
-    ///      panel draw or a dismissal.
+    /// @dev D4: best effort — a template without the hook or a reverting tip must never block draw or dismiss.
     function _tip(address deal) internal {
         try IEscrowCourtHooks(deal).creditKeeperTip(msg.sender) {} catch {}
     }
 
-    /// @dev F3/R3: a recipient's blocklist must never revert a settlement. Every token here is the registry's
-    ///      staking token (F6 binds deal tokens to it), so one owed map suffices.
+    /// @dev F3/R3: a recipient's blocklist must never revert a settlement.
     function _payOrOwe(IERC20 tkn, address to, uint256 amount) internal {
         if (amount == 0) return;
         if (!tkn.trySafeTransfer(to, amount)) {
@@ -345,22 +375,17 @@ contract AppealCourt is ReentrancyGuard {
 
     // ─── Timeout escapes (bounded liveness) ──────────────────────────────────
 
-    /// @notice Two liveness timeouts, both resolving to UPHOLD (original ruling
-    ///         stands), so appeal funds can NEVER freeze:
-    ///         (1) DRAWN but no 2/3 majority within SLA_DURATION → the drawn
-    ///             panel is paid the bond (they showed up, just couldn't agree).
-    ///         (2) NEVER DRAWN past requestedAt + SLA_DURATION — the pool was too
-    ///             small to seat 3 eligible members (C-REV-1). No panel exists to
-    ///             pay, so the bond is REFUNDED to the appellant.
-    ///         First-ruling (high-value) panels just clear — the deal stays
-    ///         Disputed and the parties keep their mutual-exit paths
-    ///         (release/refund/split are valid in Disputed).
+    /// @notice Bounded liveness timeouts resolving to UPHOLD (for appeals) or clearing
+    ///         dead first-ruling panels:
+    ///         (1) DRAWN but no 2/3 majority within SLA_DURATION → bond refunded to appellant.
+    ///         (2) NEVER DRAWN past requestedAt + SLA_DURATION (or immediately once MAX_REARMS
+    ///             is exhausted, v5.2 M-02) → bond refunded to appellant / first-panel cleared.
     function dismiss(address deal) external nonReentrant {
         Case storage c = cases[deal];
         require(c.active && !c.settled, "not dismissable");
         if (c.drawn) {
             require(block.timestamp >= c.drawDeadline, "too early");
-        } else {
+        } else if (!c.exhausted) {
             require(block.timestamp >= c.requestedAt + registry.SLA_DURATION(), "too early");
         }
         c.settled = true;
@@ -372,12 +397,8 @@ contract AppealCourt is ReentrancyGuard {
             return; // first-ruling: clear only; escrow stays Disputed (stalemate / re-request paths)
         }
 
-        // D4: credit the tip BEFORE settling — the escrow only accrues tips while still open (they are funded out of
-        // the platform fee at settlement); after _settleUphold it is Completed and the tip would be dropped.
         _tip(deal);
-        // Appeal: original ruling stands (uphold). F5 (v5): the bond is ALWAYS refunded to the appellant here —
-        // a drawn panel that reached no majority earns nothing (paying it the bond rewarded stalling).
-        _settleUphold(deal, c);
+        _settleUphold(deal);
         if (c.bond > 0 && c.challenger != address(0)) {
             _payOrOwe(IERC20(IEscrowCourtHooks(deal).token()), c.challenger, c.bond);
             emit AppealResolved(deal, Outcome.Uphold, 0, c.bond);
@@ -386,25 +407,36 @@ contract AppealCourt is ReentrancyGuard {
         }
     }
 
-    // ─── Views (targeted — the struct getter would be stack-too-deep) ────────
+    // ─── Views ───────────────────────────────────────────────────────────────
 
-    /// @notice Case lifecycle flags + the appeal economics.
     function caseOf(address deal)
         external
         view
-        returns (bool active, bool isAppeal, bool drawn, bool settled, address challenger, uint256 bond, uint256 drawBlock, uint256 drawDeadline)
+        returns (
+            bool active,
+            bool isAppeal,
+            bool drawn,
+            bool settled,
+            address challenger,
+            uint256 bond,
+            uint256 drawBlock,
+            uint256 drawDeadline
+        )
     {
         Case storage c = cases[deal];
         return (c.active, c.isAppeal, c.drawn, c.settled, c.challenger, c.bond, c.drawBlock, c.drawDeadline);
     }
 
-    /// @notice The drawn panel and its length.
+    function rearmsOf(address deal) external view returns (uint8 rearms, bool exhausted) {
+        Case storage c = cases[deal];
+        return (c.rearms, c.exhausted);
+    }
+
     function panelOf(address deal) external view returns (address[3] memory panel, uint8 panelLen) {
         Case storage c = cases[deal];
         return (c.panel, c.panelLen);
     }
 
-    /// @notice The ruling being challenged (appeals) — for uphold/overturn checks.
     function origRulingOf(address deal) external view returns (uint256 origBuyer, uint256 origSeller) {
         Case storage c = cases[deal];
         return (c.origBuyer, c.origSeller);
@@ -414,34 +446,26 @@ contract AppealCourt is ReentrancyGuard {
         return _isMember(cases[deal], who);
     }
 
-    /// @notice Whether a case is currently in flight for `deal` — lets escrow
-    ///         valves (claimStrandedPot) check the court without the full struct.
     function isCaseActive(address deal) external view returns (bool) {
         return cases[deal].active;
     }
 
-    /// @notice When the case was requested (v5: the app no longer has to estimate the not-drawn timeout).
     function requestedAtOf(address deal) external view returns (uint256) {
         return cases[deal].requestedAt;
     }
 
     // ─── Internal helpers ────────────────────────────────────────────────────
 
-    /// @dev F2: only clones recorded by the registry's matched factory may open
-    ///      or feed cases. Without this, any contract could report arbitrary
-    ///      buyer/seller/dealAmount and grief draws / farm junk cases.
     function _requireEscrow(address deal) internal view {
         require(address(registry.factory()) != address(0), "no factory");
         require(registry.factory().isEscrow(deal), "not escrow");
     }
 
-    /// @dev F3: release drawn members exactly once per case.
     function _clearPanel(Case storage c) internal {
         if (!c.drawn || c.panelCleared) return;
         c.panelCleared = true;
         registry.onPanelCleared(c.panel, c.panelLen);
     }
-
 
     function _isMember(Case storage c, address who) internal view returns (bool) {
         for (uint8 i = 0; i < c.panelLen; i++) if (c.panel[i] == who) return true;

@@ -82,7 +82,14 @@ contract EscrowCloneFactory {
     event CuratorRenounced(address indexed lastCurator);
     event EscrowCreated(address indexed escrow, address indexed implementation, bytes32 initDataHash);
 
-    constructor(ArbitratorRegistry _registry, address _feeRecipient, uint256 _platformFeeBps, uint256 _activationDelay, address _curator) {
+    constructor(
+        ArbitratorRegistry _registry,
+        address _feeRecipient,
+        uint256 _platformFeeBps,
+        uint256 _activationDelay,
+        address _curator,
+        address[] memory _initialTemplates
+    ) {
         require(address(_registry) != address(0), "zero registry");
         require(_feeRecipient != address(0), "zero");
         require(_platformFeeBps <= 1000, "fee too high");
@@ -95,6 +102,18 @@ contract EscrowCloneFactory {
         // simply names the curator key instead of inheriting the broadcaster.
         require(_curator != address(0), "zero curator");
         curator = _curator;
+
+        // Genesis templates committed at factory creation activate immediately
+        // (their codehashes are pinned at deploy time), while every subsequent
+        // template added via addTemplate() waits the full activationDelay.
+        for (uint256 i = 0; i < _initialTemplates.length; i++) {
+            address impl = _initialTemplates[i];
+            require(impl.code.length > 0, "no code");
+            require(!templates[impl].listed, "listed");
+            templates[impl] = Template({listed: true, activatesAt: uint64(block.timestamp)});
+            templateList.push(impl);
+            emit TemplateAdded(impl, impl.codehash, block.timestamp);
+        }
         // NOTE: the registry's factory binding is set by the REGISTRY deployer
         // after this constructor (registry.setFactory(address(this))) — never
         // from here; this factory isn't the registry's deployer.

@@ -74,16 +74,16 @@ contract DeployV is Script {
         require(block.chainid == vm.envUint("EXPECTED_CHAIN_ID"), "wrong chain");
         cfg = Cfg({
             feeRecipient: vm.envAddress("FEE_RECIPIENT"),
-            platformFeeBps: vm.envOr("PLATFORM_FEE_BPS", uint256(150)),
+            platformFeeBps: vm.envOr("PLATFORM_FEE_BPS", uint256(50)),
             stakingToken: vm.envAddress("STAKING_TOKEN"),
             stakeMultiple: vm.envOr("STAKE_MULTIPLE", uint256(10)),
             unbondingDelay: vm.envOr("UNBONDING_DELAY", uint256(21 days)),
             slaDuration: vm.envOr("SLA_DURATION", uint256(7 days)),
             slaSlashBps: vm.envOr("SLA_SLASH_BPS", uint256(1000)),
             overturnSlashBps: vm.envOr("OVERTURN_SLASH_BPS", uint256(5000)),
-            activationDelay: vm.envOr("ACTIVATION_DELAY", uint256(0)),
-            minStake: vm.envOr("MIN_STAKE", uint256(50e6)),
-            highValueThreshold: vm.envOr("HIGH_VALUE_THRESHOLD", uint256(25_000e6))
+            activationDelay: vm.envOr("ACTIVATION_DELAY", block.chainid == 1 ? uint256(48 hours) : uint256(0)),
+            minStake: vm.envOr("MIN_STAKE", uint256(250e6)),
+            highValueThreshold: vm.envOr("HIGH_VALUE_THRESHOLD", uint256(100_000e6))
         });
         c3 = Create3Factory(vm.envAddress("CREATE3_FACTORY"));
         // The wrapper's code participates in every address derivation — refuse
@@ -97,6 +97,12 @@ contract DeployV is Script {
         vm.startBroadcast();
         (, ops,) = vm.readCallers();
         curator = vm.envOr("CURATOR", ops);
+        if (block.chainid == 1) {
+            require(cfg.activationDelay >= 48 hours, "mainnet requires >=48h activationDelay");
+            require(curator != ops, "mainnet requires separate offline curator key");
+            require(cfg.feeRecipient != ops && cfg.feeRecipient != curator, "mainnet requires isolated feeRecipient");
+            require(cfg.minStake >= 250e6, "mainnet minStake < $250");
+        }
 
         bytes32 sReg = vm.envOr("SALT_REGISTRY", bytes32(0));
         bytes32 sFac = vm.envOr("SALT_FACTORY", bytes32(0));
@@ -132,12 +138,6 @@ contract DeployV is Script {
                 )
             ), pReg)
         );
-        factory = EscrowCloneFactory(
-            _deploy(sFac, abi.encodePacked(
-                type(EscrowCloneFactory).creationCode,
-                abi.encode(registry, cfg.feeRecipient, cfg.platformFeeBps, cfg.activationDelay, curator)
-            ), pFac)
-        );
         court = AppealCourt(
             _deploy(sCourt, abi.encodePacked(type(AppealCourt).creationCode, abi.encode(registry)), c3.predict(ops, sCourt))
         );
@@ -151,27 +151,33 @@ contract DeployV is Script {
             abi.encodePacked(type(GhostEscrowV2OpenCImpl).creationCode, abi.encode(pFac, registry, cfg.highValueThreshold, uint256(100), uint256(5e6), uint256(1), uint256(1e5))),
             c3.predict(ops, sOpen)
         );
+        address[] memory genesisTemplates = new address[](2);
+        genesisTemplates[0] = stdImpl;
+        genesisTemplates[1] = openImpl;
+        factory = EscrowCloneFactory(
+            _deploy(sFac, abi.encodePacked(
+                type(EscrowCloneFactory).creationCode,
+                abi.encode(registry, cfg.feeRecipient, cfg.platformFeeBps, cfg.activationDelay, curator, genesisTemplates)
+            ), pFac)
+        );
 
         registry.setFactory(address(factory));
         registry.setCourt(address(court));
-
-        if (curator == ops) {
-            factory.addTemplate(stdImpl);
-            factory.addTemplate(openImpl);
-        }
         vm.stopBroadcast();
 
-        // Gate-holder verification (A3): fail the run, not the postmortem.
+        // Gate-holder & genesis template verification: fail the run, not the postmortem.
         require(registry.deployer() == ops, "registry deployer != ops");
         require(factory.curator() == curator, "factory curator != intended");
         require(address(registry.factory()) == address(factory), "factory not bound");
         require(registry.court() == address(court), "court not bound");
+        require(factory.templateCount() == 2, "genesis template count != 2");
+        (bool stdListed, uint64 stdAct) = factory.templates(stdImpl);
+        (bool openListed, uint64 openAct) = factory.templates(openImpl);
+        require(stdListed && stdAct <= block.timestamp, "stdImpl not active at genesis");
+        require(openListed && openAct <= block.timestamp, "openImpl not active at genesis");
 
         _log();
         _record();
-        if (curator != ops) {
-            console2.log("NEXT: run AddTemplates with the CURATOR key (FACTORY/STD_IMPL/OPEN_IMPL env).");
-        }
     }
 
     /// @dev When `salt` is non-zero (a real ground salt, not a rehearsal), the
@@ -241,5 +247,20 @@ contract AddTemplates is Script {
         factory.addTemplate(vm.envAddress("OPEN_IMPL"));
         vm.stopBroadcast();
         console2.log("templates added; activation delay:", factory.activationDelay());
+    }
+}
+
+/// @dev Retire an existing/canary EscrowCloneFactory by permanently renouncing its curator key (H-01).
+///      Usage: FACTORY=0xa5882b01f89ADD8dC948b61178b3B9F1e6827F5c EXPECTED_CHAIN_ID=1 \
+///        forge script script/DeployV.s.sol:RenounceCurator --rpc-url <chain> --private-key $CURATOR_KEY --broadcast
+contract RenounceCurator is Script {
+    function run() external {
+        require(block.chainid == vm.envUint("EXPECTED_CHAIN_ID"), "wrong chain");
+        EscrowCloneFactory factory = EscrowCloneFactory(vm.envAddress("FACTORY"));
+        vm.startBroadcast();
+        factory.renounceCurator();
+        vm.stopBroadcast();
+        require(factory.curator() == address(0), "curator not renounced");
+        console2.log("curator permanently renounced on factory:", address(factory));
     }
 }

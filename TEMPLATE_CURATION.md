@@ -15,10 +15,10 @@ that append safe.
    `msg.sender == FACTORY`, is one-shot, and the implementation constructor
    self-locks (`_initialized = true`) so the bare implementation can never be
    a deal.
-2. **Eligibility gate.** `initialize` calls
-   `registry.isEligible(arbitrator, dealAmount)` (or the template's total
-   value) and reverts otherwise, BEFORE any state becomes fundable (§5.1-C,
-   relocated per plan §2.1).
+2. **Token, deal-floor & random-draw gates.** `initialize` binds `_token ==
+   address(registry.STAKING_TOKEN())`, enforces `_dealAmount >= MIN_DEAL_AMOUNT`,
+   and rejects pre-nominated arbitrators (`_arbitrator == address(0) &&
+   _arbitratorFee == 0`), BEFORE any state becomes fundable.
 3. **Court gate.** `initialize` requires `registry.court() != address(0)`.
 4. **Bounded dispute lifecycle.** Every path that calls
    `registry.onDisputeOpened`/`onAssigned` has a guaranteed terminal path that
@@ -34,9 +34,10 @@ that append safe.
 5. **Court-callback surface.** If the template uses appeals/panels it exposes
    the court-expected `IEscrowCourtHooks` selectors (`buyer()`, `seller()`,
    `dealAmount()`, `createdAtBlock()`, `token()`, `applyFirstRuling(...)`,
-   `settleAppealUphold()`, `settleAppealOverturn(uint256,uint256)`, and
-   `creditKeeperTip(address)`) with court-only auth on the settle/ruling
-   callbacks, sets `createdAtBlock` immutably to `block.number` inside
+   `settleAppealUphold()`, `settleAppealOverturn(uint256,uint256,bytes32,bool)`,
+   and `creditKeeperTip(address)`) with court-only auth on the settle/ruling
+   callbacks, cancels active first-panel cases via `court.cancelFirstPanel(address(this))`
+   on mutual settlement, sets `createdAtBlock` immutably to `block.number` inside
    `initialize()` (never mutable or future-dated), and opens a new case only
    when no case is in flight (sequential-case contract, court `_request`).
 6. **No delegatecall out, no selfdestruct, no admin.** The template's clones
@@ -48,8 +49,9 @@ that append safe.
 8. **CEI + reentrancy.** State transitions before external transfers;
    nonReentrant on fund-moving entrypoints (match GhostEscrowV2CImpl
    discipline).
-9. **Reproducible build.** Compiled with the repo profile (solc pinned,
-   `via_ir = false`, `bytecode_hash = "none"`, `cbor_metadata = false`);
+9. **Reproducible build.** Compiled with the repo profile (solc `0.8.28` pinned,
+   `via_ir = true`, `optimizer_runs = 200`, `evm_version = "paris"`,
+   `bytecode_hash = "none"`, `cbor_metadata = false`);
    the `TemplateAdded.codehash` must equal the source-built
    `keccak256(deployedBytecode)` and be recorded in the review doc.
 10. **Tests.** Template-specific forge suite green, including: initialize

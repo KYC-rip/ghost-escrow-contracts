@@ -5,32 +5,31 @@ Immutable, no-admin escrow contracts for [Ghost Escrow](https://escrow.kyc.rip)
 staked, slashable arbitrators. No owner keys, no upgrades, no admin backdoor:
 once a deal exists, nobody — including us — can change its rules.
 
-> **Status: testnet.** These contracts run on Sepolia today. An independent
-> security review is scheduled before any mainnet deployment.
+> **Status: Ethereum Mainnet (`v5.2`).** Deployed via CREATE3 deterministic vanity addresses with an immutable 48-hour template activation timelock and full Sourcify exact-match verification.
 
-## Current version — Arbitrator Model v2 + clone factory 
+## Current version — v5.2 (Ethereum Mainnet)
 
-Live on **Sepolia** (v4 triad, security batch of 2026-08-29, all sources
-[verified on Sourcify](https://sourcify.dev)):
+Live on **Ethereum Mainnet** (chain ID `1`, deployed at blocks `26706609`–`26706615`, all sources [verified on Sourcify](https://sourcify.dev)):
 
-| Contract | Address |
-|---|---|
-| `ArbitratorRegistry` | `0xE39dDD8b10Fb5b054688E6b14CCA2D01388DBA08` |
-| `EscrowCloneFactory` | `0x40D9Daed6A705e2001F52E73266e45c1a71A35fd` |
-| `AppealCourt` | `0x0f9C57234Cf133eA4B715Eb280B2F3Cac75c8a36` |
-| `GhostEscrowV2CImpl` | `0x74fFF29f57d943A6784Dc28EDb4Be748588C4443` |
-| `GhostEscrowV2OpenCImpl` | `0x05a2538F73e704Cb9dB0E5E8011327333e5AB5Bd` |
+| Contract | Address | Codehash (`keccak256(runtimeCode)`) |
+|---|---|---|
+| `ArbitratorRegistry` | `0x000000AEee00dAeAAa9e776db4BF451a5eCE5afE` | `0xd246b63f539b0edf512ec30f1a995dfe556bd7e6cfa5d86c63317ca53c92bbe3` |
+| `EscrowCloneFactory` | `0x000000D0c13fe25337697704A8a92fD854E8FAc7` | `0xee7a18dfd85c293dd2de08d7df08c48a07ce7f7cf6d9bb8c325865ee92ca0e8e` |
+| `AppealCourt` | `0x0000009193e7460Be143a4D86E18CCE5803f5eA1` | `0xa9bdb42d983347b93838cd2c9cd78fac18317768677bac7eaefa75ba1caceca7` |
+| `GhostEscrowV2CImpl` | `0x0000006Fa0dB6f1706d236B2a18a594dECB7deA1` | `0xc0de316f883fc76008a90006483535673873638f539d894c4c00a1b63f1bf9b8` |
+| `GhostEscrowV2OpenCImpl` | `0x0000004E500A57fE572e914E4BB4a88cC4f4dEa1` | `0x7986450928bc00bfa72a214ce69f3fda5d4f607550eb37167ea0034b827420d7` |
+| `Create3Factory` | `0xC0d740C874aD65Bb9d108769C9B9A9Ff7453033e` | `0x999c05a125fb0eccf6817b569be9be9751638b60d259fbe68c9baf62ae60b278` |
 
-Deploy record: `deployments-v3.json`. Every deal is an EIP-1167 clone of a
-template implementation; templates are append-only (`addTemplate`, 48h timelock
+Deploy record: `deployments-v5-mainnet.json` (`deployments-vanity.json`). Every deal is an EIP-1167 clone of a
+template implementation; post-genesis templates are append-only (`addTemplate`, immutable 48h timelock
 on mainnet) and **existing deals never migrate** — each runs to completion on
 the code it was created with.
 
 Reproduce + verify:
 
 ```bash
-forge build && forge test          # 290 tests
-cast codehash <address> --rpc-url <rpc>   # compare against your own build
+forge build && forge test          # 349 tests across 32 suites
+cast codehash <address> --rpc-url https://ethereum-rpc.publicnode.com
 ```
 
 The v1.1 reference notes below describe the original single-template design and

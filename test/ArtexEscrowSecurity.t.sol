@@ -2,7 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {GhostTestBaseD} from "./utils/GhostTestBaseD.sol";
+import {GhostTestBaseD, GhostEscrowBase} from "./utils/GhostTestBaseD.sol";
 import {GhostEscrowV2CImpl} from "../src/GhostEscrowV2CImpl.sol";
 import {GhostEscrowV2OpenCImpl} from "../src/GhostEscrowV2OpenCImpl.sol";
 import {ArbitratorRegistry} from "../src/ArbitratorRegistry.sol";
@@ -27,7 +27,7 @@ contract ArtexEscrowSecurityTest is GhostTestBaseD {
         registry = new ArbitratorRegistry(
             IERC20(address(token)), STAKE_MULTIPLE, UNBONDING, SLA_DURATION, SLA_SLASH_BPS, OVERTURN_SLASH_BPS, MIN_STAKE, address(this)
         );
-        factory = new EscrowCloneFactory(registry, feeRecipient, FEE_BPS, 0, address(this));
+        factory = new EscrowCloneFactory(registry, feeRecipient, FEE_BPS, 0, address(this), new address[](0));
         court = new AppealCourt(registry);
         registry.setFactory(address(factory));
         registry.setCourt(address(court));
@@ -407,9 +407,9 @@ contract ArtexEscrowSecurityTest is GhostTestBaseD {
         registry.requestUnbond(1_000e6);
         assertEq(registry.effectiveStakeBefore(a1, dealBlock), 2_000e6);
 
-        // a2 gets overturn-slashed 50% by court -> stake drops to $1,500 (< $2,600 required).
+        // a2 gets overturn-slashed 50% on a $30k deal by court -> stake drops to $1,500 (< $2,600 required).
         vm.prank(address(court));
-        registry.slashOnOverturn(a2);
+        registry.slashOnOverturn(a2, 30_000e6);
         assertEq(registry.effectiveStakeBefore(a2, dealBlock), 1_500e6);
 
         // Neither can be drawn for the $26k deal anymore.
@@ -460,7 +460,7 @@ contract ArtexEscrowSecurityTest is GhostTestBaseD {
                 try registry.withdraw() {} catch {}
             } else {
                 vm.prank(address(court));
-                try registry.slashOnOverturn(actor) {} catch {}
+                try registry.slashOnOverturn(actor, 100_000e6) {} catch {}
             }
             expectedAtEndOfBlock[curOffset] = registry.freeStakeOf(actor);
         }
@@ -504,14 +504,15 @@ contract ArtexEscrowSecurityTest is GhostTestBaseD {
         court.vote(address(e), AMOUNT, 0, keccak256("esc"));
         vm.prank(panel[1]);
         court.vote(address(e), AMOUNT, 0, keccak256("esc"));
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.RuledPendingAppeal));
+        // v5.2 L-01: escalated 3-panel rulings settle immediately to Completed (no dead 48h appeal hold).
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Completed));
 
-        // Attempting to appeal the escalated 3-panel ruling MUST revert ("panel final"), NOT pass address(0).
-        uint256 bond = (AMOUNT * e.APPEAL_BOND_BPS()) / 10_000;
+        // Attempting to appeal the settled escalated 3-panel ruling MUST revert.
+        uint256 bond = e.appealBondRequired();
         token.mint(seller, bond);
         vm.startPrank(seller);
         token.approve(address(e), bond);
-        vm.expectRevert(bytes("panel final"));
+        vm.expectRevert(bytes("not ruled-pending"));
         e.appeal();
         vm.stopPrank();
     }
@@ -598,9 +599,9 @@ contract ArtexEscrowSecurityTest is GhostTestBaseD {
         reg100.requestUnbond(100e6);
         vm.stopPrank();
 
-        // 100% overturn slash drains stake to 0 -> _exit must wipe stale pendingTotal and tranches!
+        // 100% overturn slash on a $2k deal ($200 tier stake) drains stake to 0 -> _exit must wipe stale pendingTotal and tranches!
         vm.prank(address(court));
-        reg100.slashOnOverturn(victimArb);
+        reg100.slashOnOverturn(victimArb, 2_000e6);
         assertEq(reg100.stakeOf(victimArb), 0);
         (uint256 pend,) = reg100.pendingUnbondOf(victimArb);
         assertEq(pend, 0, "stale pendingTotal cleared on _exit");
@@ -718,19 +719,27 @@ contract ArtexEscrowSecurityTest is GhostTestBaseD {
             _stakeNoRoll(sybils[i], HV_STAKE, "open-sybil");
         }
 
-        // Buyer joins, funds, and disputes.
+        // Buyer joins with ephemeral bearer invite key (v5.2 H-06), funds, and disputes.
         uint256 dl = vm.getBlockTimestamp() + 1 hours;
+        uint256 ikPk = 0x1B17E;
+        address ikAddr = vm.addr(ikPk);
         bytes32 joinDigest = SigUtils.digest(
             address(openDeal),
             chainId,
-            keccak256(abi.encode(keccak256("Join(address deal,uint256 deadline,address joiner)"), address(openDeal), dl, address(0)))
+            keccak256(abi.encode(keccak256("Join(address deal,uint256 deadline,address joiner)"), address(openDeal), dl, ikAddr))
         );
         bytes memory sig = _sig(sellerPk, joinDigest);
+        bytes32 claimDigest = SigUtils.digest(
+            address(openDeal),
+            chainId,
+            keccak256(abi.encode(keccak256("ClaimJoin(address deal,address claimant,uint256 deadline)"), address(openDeal), buyer, dl))
+        );
+        bytes memory claimSig = _sig(ikPk, claimDigest);
         uint256 fee = openDeal.arbitratorFee();
         token.mint(buyer, HV_DEAL + fee);
         vm.startPrank(buyer);
         token.approve(address(openDeal), HV_DEAL + fee);
-        openDeal.joinAndDeposit(dl, address(0), sig, HV_DEAL);
+        openDeal.joinAndDeposit(dl, ikAddr, sig, claimSig, HV_DEAL);
         openDeal.openDispute();
         vm.stopPrank();
 

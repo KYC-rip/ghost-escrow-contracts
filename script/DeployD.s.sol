@@ -44,9 +44,10 @@ contract DeployD is Script {
 
     function run() external {
         require(block.chainid == vm.envOr("EXPECTED_CHAIN_ID", uint256(11155111)), "wrong chain");
+        require(block.chainid != 1, "mainnet must use DeployV (CREATE3 + 48h timelock + 2-key flow)");
         cfg = Cfg({
             feeRecipient: vm.envAddress("FEE_RECIPIENT"),
-            platformFeeBps: vm.envOr("PLATFORM_FEE_BPS", uint256(150)),
+            platformFeeBps: vm.envOr("PLATFORM_FEE_BPS", uint256(50)),
             stakingToken: vm.envAddress("STAKING_TOKEN"),
             stakeMultiple: vm.envOr("STAKE_MULTIPLE", uint256(10)),
             unbondingDelay: vm.envOr("UNBONDING_DELAY", uint256(21 days)),
@@ -54,8 +55,8 @@ contract DeployD is Script {
             slaSlashBps: vm.envOr("SLA_SLASH_BPS", uint256(1000)),
             overturnSlashBps: vm.envOr("OVERTURN_SLASH_BPS", uint256(5000)),
             activationDelay: vm.envOr("ACTIVATION_DELAY", uint256(0)),
-            minStake: vm.envOr("MIN_STAKE", uint256(50e6)), // F4: $50 floor vs dust sybils
-            highValueThreshold: vm.envOr("HIGH_VALUE_THRESHOLD", uint256(25_000e6)) // F7: 6-dec tokens
+            minStake: vm.envOr("MIN_STAKE", uint256(250e6)), // v5.2 M-03: $250 floor
+            highValueThreshold: vm.envOr("HIGH_VALUE_THRESHOLD", uint256(100_000e6)) // v5.2: $100k 3-panel threshold
         });
 
         vm.startBroadcast();
@@ -74,7 +75,9 @@ contract DeployD is Script {
             cfg.minStake,
             opsDeployer
         );
-        factory = new EscrowCloneFactory(registry, cfg.feeRecipient, cfg.platformFeeBps, cfg.activationDelay, curator);
+        factory = new EscrowCloneFactory(
+            registry, cfg.feeRecipient, cfg.platformFeeBps, cfg.activationDelay, curator, new address[](0)
+        );
         court = new AppealCourt(registry);
         registry.setFactory(address(factory));
         registry.setCourt(address(court));

@@ -110,10 +110,10 @@ contract AppealCourtTest is GhostTestBaseV2 {
         escrowV2 = _deployV2Escrow();
         _ruleTo(AMOUNT / 2, AMOUNT / 2);
 
-        _appeal(seller);
+        _appeal(buyer); // buyer appeals 50/50 seeking 100%
         _draw();
 
-        // Two members vote a DIFFERENT split (all to buyer) → OVERTURN.
+        // Two members vote 100% to buyer (+50% directional gain >= 10% threshold) → OVERTURN.
         _panelVote(p1, AMOUNT, 0);
         _panelVote(p2, AMOUNT, 0);
 
@@ -128,11 +128,9 @@ contract AppealCourtTest is GhostTestBaseV2 {
         uint256 slash = STAKE_FOR_AMOUNT * OVERTURN_SLASH_BPS / 10000;
         assertEq(registry.stakeOf(arb), STAKE_FOR_AMOUNT - slash, "arb slashed by overturn bps");
         uint256 third = slash / 3;
-        // Appellant (seller) bond refunded in full (deal token) → net cost 0.
-        // seller also gets 0 from the re-settle. So seller balance == BOND refund.
-        assertEq(token.balanceOf(seller), BOND, "appellant bond refunded");
-        // buyer: re-settled share (all of remaining) + arb fee pot (opener won).
-        assertEq(token.balanceOf(buyer), remaining + ARB_FEE, "buyer resettle+fee");
+        assertEq(token.balanceOf(seller), 0, "losing seller gets 0");
+        // buyer (appellant + opener): re-settled share (all of remaining) + bond refund + arb fee pot.
+        assertEq(token.balanceOf(buyer), remaining + BOND + ARB_FEE, "buyer resettle+bond+fee");
         // panel each got a slash third (USDC).
         assertEq(token.balanceOf(p1), third + (slash - third * 3), "p1 slash share+dust");
         assertEq(token.balanceOf(p2), third, "p2 slash share");
@@ -260,7 +258,7 @@ contract AppealCourtTest is GhostTestBaseV2 {
         _stakeArbEligible();
         vm.prank(stranger);
         vm.expectRevert(bytes("not court"));
-        registry.slashOnOverturn(arb);
+        registry.slashOnOverturn(arb, AMOUNT);
     }
 
     // ─── high-value first-ruling panel (C-2, FINAL) ─────────────────────────────
@@ -362,7 +360,7 @@ contract AppealCourtTest is GhostTestBaseV2 {
         vm.prank(arb);
         escrowV2.rule(AMOUNT / 2, AMOUNT / 2, keccak256("r"));
 
-        // seller appeals: bond in the DEAL token.
+        // seller appeals: bond in the DEAL token, seeking 100% for seller.
         dealTok.mint(seller, BOND);
         vm.startPrank(seller);
         dealTok.approve(address(escrowV2), BOND);
@@ -370,8 +368,8 @@ contract AppealCourtTest is GhostTestBaseV2 {
         vm.stopPrank();
 
         _draw();
-        _panelVote(p1, AMOUNT, 0); // overturn
-        _panelVote(p2, AMOUNT, 0);
+        _panelVote(p1, 0, AMOUNT); // material overturn in appellant (seller)'s favor
+        _panelVote(p2, 0, AMOUNT);
 
         // Slash proceeds are USDC (base token) → panel; arb slashed by the bps.
         uint256 slash = STAKE_FOR_AMOUNT * OVERTURN_SLASH_BPS / 10000;
@@ -379,11 +377,11 @@ contract AppealCourtTest is GhostTestBaseV2 {
         assertEq(token.balanceOf(p1), third + (slash - third * 3), "p1 USDC slash");
         assertEq(token.balanceOf(p2), third, "p2 USDC slash");
         assertEq(registry.stakeOf(arb), STAKE_FOR_AMOUNT - slash, "arb slashed by overturn bps");
-        // Bond (deal token) refunded to the appellant — NOT to the panel.
-        assertEq(dealTok.balanceOf(seller), BOND, "appellant dealTok bond refund");
+        // Bond (deal token) refunded to the appellant — NOT to the panel (plus seller's net payout).
+        uint256 fee = AMOUNT * FEE_BPS / 10000;
+        assertEq(dealTok.balanceOf(seller), (AMOUNT - fee) + BOND, "appellant dealTok payout + bond refund");
         assertEq(dealTok.balanceOf(p1), 0, "panel got no dealTok on overturn");
         // Re-settle in the deal token.
-        uint256 fee = AMOUNT * FEE_BPS / 10000;
         assertEq(dealTok.balanceOf(feeRecipient), fee, "fee once (deal token)");
     }
 

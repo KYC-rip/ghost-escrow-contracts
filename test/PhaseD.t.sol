@@ -2,7 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {GhostTestBaseD, MockSequentialTemplate} from "./utils/GhostTestBaseD.sol";
+import {GhostTestBaseD, MockSequentialTemplate, GhostEscrowBase} from "./utils/GhostTestBaseD.sol";
 import {GhostEscrowV2CImpl} from "../src/GhostEscrowV2CImpl.sol";
 import {GhostEscrowV2OpenCImpl} from "../src/GhostEscrowV2OpenCImpl.sol";
 import {EscrowCloneFactory} from "../src/EscrowCloneFactory.sol";
@@ -51,7 +51,8 @@ contract PhaseDFactoryTest is GhostTestBaseD {
 
     function test_activationTimelock_gatesCreate() public {
         // Fresh factory with a 48h delay; templates unusable until it elapses.
-        EscrowCloneFactory delayed = new EscrowCloneFactory(registry, feeRecipient, FEE_BPS, 48 hours, address(this));
+        EscrowCloneFactory delayed =
+            new EscrowCloneFactory(registry, feeRecipient, FEE_BPS, 48 hours, address(this), new address[](0));
         GhostEscrowV2CImpl impl = new GhostEscrowV2CImpl(address(delayed), registry, 25_000e6, 100, 5e6, 1, 1e5);
         delayed.addTemplate(address(impl));
         _stakeArbEligible();
@@ -149,7 +150,7 @@ contract PhaseDFactoryTest is GhostTestBaseD {
         ArbitratorRegistry reg2 = new ArbitratorRegistry(
             IERC20(address(token)), STAKE_MULTIPLE, UNBONDING, SLA_DURATION, SLA_SLASH_BPS, OVERTURN_SLASH_BPS, 0, address(this)
         );
-        EscrowCloneFactory f2 = new EscrowCloneFactory(reg2, feeRecipient, FEE_BPS, 0, address(this));
+        EscrowCloneFactory f2 = new EscrowCloneFactory(reg2, feeRecipient, FEE_BPS, 0, address(this), new address[](0));
         GhostEscrowV2CImpl impl2 = new GhostEscrowV2CImpl(address(f2), reg2, 25_000e6, 100, 5e6, 1, 1e5);
         f2.addTemplate(address(impl2));
         reg2.setFactory(address(f2));
@@ -175,7 +176,7 @@ contract PhaseDFactoryTest is GhostTestBaseD {
 /// Full lifecycle on standard-template clones (uphold + overturn + hooks + 712).
 contract PhaseDLifecycleTest is GhostTestBaseD {
     function _settled(GhostEscrowV2CImpl e) internal view returns (bool) {
-        return uint256(e.state()) == uint256(GhostEscrowV2CImpl.State.Completed);
+        return uint256(e.state()) == uint256(GhostEscrowBase.State.Completed);
     }
 
     function test_clone_depositLifecycle_andHooks() public {
@@ -189,7 +190,7 @@ contract PhaseDLifecycleTest is GhostTestBaseD {
         e.rule(0, AMOUNT, keccak256("r"));
         // F1 (v5): the case stays open through the appeal window...
         assertEq(registry.openCases(arb), 1);
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.RuledPendingAppeal));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.RuledPendingAppeal));
         // ...and closes when the ruling is finalized.
         vm.warp(block.timestamp + e.APPEAL_WINDOW() + 1);
         e.finalize();
@@ -283,6 +284,8 @@ contract PhaseDLifecycleTest is GhostTestBaseD {
 
 /// Open-template (deploy-then-join) on clones.
 contract PhaseDOpenTest is GhostTestBaseD {
+    uint256 internal constant IK_PK = 0x1B17E;
+
     function _openInitData(bool creatorIsBuyer) internal view returns (bytes memory) {
         return creatorIsBuyer ? _initData(buyer, address(0)) : _initData(address(0), seller);
     }
@@ -294,6 +297,13 @@ contract PhaseDOpenTest is GhostTestBaseD {
         return SigUtils.digest(deal, chainId, structHash);
     }
 
+    function _claimDigest(address deal, address claimant, uint256 deadline) internal view returns (bytes32) {
+        bytes32 structHash = keccak256(
+            abi.encode(keccak256("ClaimJoin(address deal,address claimant,uint256 deadline)"), deal, claimant, deadline)
+        );
+        return SigUtils.digest(deal, chainId, structHash);
+    }
+
     function test_open_sellerOpen_joinWithInvite() public {
         _stakeArbEligible();
         address deal = factory.createDeal(address(openImpl), _openInitData(true), bytes32(uint256(30)));
@@ -301,9 +311,11 @@ contract PhaseDOpenTest is GhostTestBaseD {
         assertEq(e.creator(), buyer);
         assertTrue(e.creatorIsBuyer());
         uint256 dl = block.timestamp + 24 hours;
-        bytes memory inviteSig = _sig(buyerPk, _joinDigest(deal, dl, address(0)));
+        address ikAddr = vm.addr(IK_PK);
+        bytes memory inviteSig = _sig(buyerPk, _joinDigest(deal, dl, ikAddr));
+        bytes memory claimSig = _sig(IK_PK, _claimDigest(deal, seller, dl));
         vm.prank(seller);
-        e.join(dl, address(0), inviteSig);
+        e.join(dl, ikAddr, inviteSig, claimSig);
         assertTrue(e.joined());
         assertEq(e.seller(), seller);
     }
@@ -313,16 +325,18 @@ contract PhaseDOpenTest is GhostTestBaseD {
         address deal = factory.createDeal(address(openImpl), _openInitData(false), bytes32(uint256(31)));
         GhostEscrowV2OpenCImpl e = GhostEscrowV2OpenCImpl(deal);
         uint256 dl = block.timestamp + 24 hours;
-        bytes memory inviteSig = _sig(sellerPk, _joinDigest(deal, dl, address(0)));
+        address ikAddr = vm.addr(IK_PK);
+        bytes memory inviteSig = _sig(sellerPk, _joinDigest(deal, dl, ikAddr));
+        bytes memory claimSig = _sig(IK_PK, _claimDigest(deal, buyer, dl));
         _fund(buyer, AMOUNT);
         vm.startPrank(buyer);
         token.approve(deal, AMOUNT);
         // OPEN-CR-1: partial funding reverts
         vm.expectRevert(bytes("must fully fund"));
-        e.joinAndDeposit(dl, address(0), inviteSig, AMOUNT / 2);
-        e.joinAndDeposit(dl, address(0), inviteSig, AMOUNT);
+        e.joinAndDeposit(dl, ikAddr, inviteSig, claimSig, AMOUNT / 2);
+        e.joinAndDeposit(dl, ikAddr, inviteSig, claimSig, AMOUNT);
         vm.stopPrank();
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2OpenCImpl.State.Active));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Active));
         assertEq(e.buyer(), buyer);
     }
 
@@ -335,7 +349,7 @@ contract PhaseDOpenTest is GhostTestBaseD {
         vm.prank(buyer);
         e.cancelUnjoined();
         assertEq(token.balanceOf(buyer) - before, 77e6);
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2OpenCImpl.State.Cancelled));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Cancelled));
     }
 }
 
@@ -438,7 +452,7 @@ contract PhaseDSequentialCourtTest is GhostTestBaseD {
         court.vote(address(e), 0, AMOUNT, keccak256("u"));
         vm.prank(panel[1]);
         court.vote(address(e), 0, AMOUNT, keccak256("u"));
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.Completed));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Completed));
         vm.prank(buyer);
         vm.expectRevert(bytes("not ruled-pending"));
         e.appeal();

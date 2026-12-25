@@ -2,7 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {GhostTestBaseD} from "./utils/GhostTestBaseD.sol";
+import {GhostTestBaseD, GhostEscrowBase} from "./utils/GhostTestBaseD.sol";
 import {GhostEscrowV2CImpl} from "../src/GhostEscrowV2CImpl.sol";
 import {ArbitratorRegistry} from "../src/ArbitratorRegistry.sol";
 import {AppealCourt} from "../src/AppealCourt.sol";
@@ -29,7 +29,7 @@ contract FakeDeal {
     }
 
     function settleAppealUphold() external {}
-    function settleAppealOverturn(uint256, uint256) external {}
+    function settleAppealOverturn(uint256, uint256, bytes32, bool) external {}
     function applyFirstRuling(address, address, address, uint256, uint256, bytes32) external {}
 }
 
@@ -261,8 +261,8 @@ contract SecurityFixesTest is GhostTestBaseD {
         court.drawPanel(address(e));
         (address[3] memory panel,) = court.panelOf(address(e));
         uint256 before0 = token.balanceOf(panel[0]);
-        _voteMajority(address(e), AMOUNT, 0); // panel rules 100% buyer
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.RuledPendingAppeal));
+        _voteMajority(address(e), AMOUNT, 0); // panel rules 100% buyer (immediate finality in v5.2 L-01)
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Completed));
         assertEq(e.arbitratorFeePot(), 0, "pot paid to the panel");
         assertEq(token.balanceOf(panel[0]) - before0, ARB_FEE / 3 + (ARB_FEE - (ARB_FEE / 3) * 3));
     }

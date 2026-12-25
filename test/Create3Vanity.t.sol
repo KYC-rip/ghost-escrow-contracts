@@ -71,13 +71,6 @@ contract Create3VanityTest is Test {
             ))
         );
         assertEq(address(registry), aReg);
-        EscrowCloneFactory factory = EscrowCloneFactory(
-            c3.deploy(sFac, abi.encodePacked(
-                type(EscrowCloneFactory).creationCode,
-                abi.encode(registry, address(0xFEE5), uint256(150), uint256(0), curator)
-            ))
-        );
-        assertEq(address(factory), aFac);
         AppealCourt court = AppealCourt(
             c3.deploy(sCourt, abi.encodePacked(type(AppealCourt).creationCode, abi.encode(registry)))
         );
@@ -87,24 +80,43 @@ contract Create3VanityTest is Test {
         GhostEscrowV2OpenCImpl openImpl = GhostEscrowV2OpenCImpl(
             c3.deploy(sOpen, abi.encodePacked(type(GhostEscrowV2OpenCImpl).creationCode, abi.encode(aFac, registry, uint256(25_000e6), uint256(100), uint256(5e6), uint256(1), uint256(1e5))))
         );
+        address[] memory genesis = new address[](2);
+        genesis[0] = address(stdImpl);
+        genesis[1] = address(openImpl);
+        EscrowCloneFactory factory = EscrowCloneFactory(
+            c3.deploy(sFac, abi.encodePacked(
+                type(EscrowCloneFactory).creationCode,
+                abi.encode(registry, address(0xFEE5), uint256(150), uint256(48 hours), curator, genesis)
+            ))
+        );
+        assertEq(address(factory), aFac);
 
         // Step 1 continued: the ops EOA (registry.deployer) binds.
         registry.setFactory(address(factory));
         registry.setCourt(address(court));
         vm.stopPrank();
 
-        // Gate-holder verification (A3): the named keys hold the gates.
+        // Gate-holder verification (A3): the named keys hold the gates, and genesis templates are active immediately.
         assertEq(registry.deployer(), ops);
         assertEq(factory.curator(), curator);
+        assertEq(factory.activationDelay(), 48 hours);
+        assertEq(factory.templateCount(), 2);
+        (bool stdListed, uint64 stdAct) = factory.templates(address(stdImpl));
+        (bool openListed, uint64 openAct) = factory.templates(address(openImpl));
+        assertTrue(stdListed && stdAct == block.timestamp);
+        assertTrue(openListed && openAct == block.timestamp);
 
-        // Step 2: the CURATOR key (not ops) registers the templates.
+        // Post-deploy upgrades still require CURATOR (not ops) and wait the full 48h timelock.
+        GhostEscrowV2CImpl vNext =
+            new GhostEscrowV2CImpl(aFac, registry, uint256(25_000e6), uint256(100), uint256(5e6), uint256(1), uint256(1e5));
         vm.prank(ops);
         vm.expectRevert(bytes("not curator"));
-        factory.addTemplate(address(stdImpl));
-        vm.startPrank(curator);
-        factory.addTemplate(address(stdImpl));
-        factory.addTemplate(address(openImpl));
-        vm.stopPrank();
+        factory.addTemplate(address(vNext));
+        vm.prank(curator);
+        factory.addTemplate(address(vNext));
+        (bool nextListed, uint64 nextAct) = factory.templates(address(vNext));
+        assertTrue(nextListed);
+        assertEq(nextAct, block.timestamp + 48 hours);
 
         // Wiring identical to the DeployD path.
         assertEq(address(registry.factory()), address(factory));

@@ -2,7 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {GhostTestBaseD} from "./utils/GhostTestBaseD.sol";
+import {GhostTestBaseD, GhostEscrowBase} from "./utils/GhostTestBaseD.sol";
 import {GhostEscrowV2CImpl} from "../src/GhostEscrowV2CImpl.sol";
 import {GhostEscrowV2OpenCImpl} from "../src/GhostEscrowV2OpenCImpl.sol";
 import {MockERC20} from "./utils/MockERC20.sol";
@@ -75,7 +75,7 @@ contract V5Test is GhostTestBaseD {
         _stakeArbEligible();
         GhostEscrowV2CImpl e = _deal(10);
         _openDisputeOnly(e);
-        assertEq(_phase(e), uint256(GhostEscrowV2CImpl.ArbPhase.Drawing));
+        assertEq(_phase(e), uint256(GhostEscrowBase.ArbPhase.Drawing));
         // R1: none of the "arbitrator == 0" paths open up while the draw is pending.
         vm.prank(buyer);
         vm.expectRevert(bytes("not slashed"));
@@ -101,7 +101,7 @@ contract V5Test is GhostTestBaseD {
         vm.prank(stranger);
         e.drawArbitrator();
         assertEq(e.arbitrator(), arb);
-        assertEq(_phase(e), uint256(GhostEscrowV2CImpl.ArbPhase.Seated));
+        assertEq(_phase(e), uint256(GhostEscrowBase.ArbPhase.Seated));
         (bool assigned, address a,,, uint256 assignedAt) = registry.assignmentOf(address(e));
         assertTrue(assigned);
         assertEq(a, arb);
@@ -163,12 +163,12 @@ contract V5Test is GhostTestBaseD {
         for (uint256 i = 0; i < 2; i++) {
             vm.roll(e.drawBlock() + 300);
             e.drawArbitrator();
-            assertEq(_phase(e), uint256(GhostEscrowV2CImpl.ArbPhase.Drawing));
+            assertEq(_phase(e), uint256(GhostEscrowBase.ArbPhase.Drawing));
             assertEq(e.rearms(), i + 1);
         }
         vm.roll(e.drawBlock() + 300);
         e.drawArbitrator();
-        assertEq(_phase(e), uint256(GhostEscrowV2CImpl.ArbPhase.Exhausted));
+        assertEq(_phase(e), uint256(GhostEscrowBase.ArbPhase.Exhausted));
         vm.expectRevert(bytes("not drawing"));
         e.drawArbitrator();
         assertEq(e.tipsTotal(), 0, "re-arms and exhaustion never tip");
@@ -190,7 +190,7 @@ contract V5Test is GhostTestBaseD {
         uint256 s0 = token.balanceOf(seller);
         vm.prank(seller);
         e.stalemateSplit();
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.Completed));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Completed));
         assertEq(token.balanceOf(seller) - s0, AMOUNT / 2, "fee-free half");
         assertEq(token.balanceOf(buyer) - b0, AMOUNT / 2 + ARB_FEE, "half + the fee pot back to the opener");
         assertEq(token.balanceOf(feeRecipient), 0, "no platform fee on a stalemate");
@@ -209,7 +209,7 @@ contract V5Test is GhostTestBaseD {
     function test_stalemate_highValue_noPanel_afterDismiss() public {
         GhostEscrowV2CImpl e = _hvDeal(22);
         _openDisputeOnly(e);
-        assertEq(_phase(e), uint256(GhostEscrowV2CImpl.ArbPhase.Panel));
+        assertEq(_phase(e), uint256(GhostEscrowBase.ArbPhase.Panel));
         vm.warp(block.timestamp + 14 days);
         vm.prank(buyer);
         vm.expectRevert(bytes("decidable")); // the first-panel case is still in flight
@@ -220,7 +220,7 @@ contract V5Test is GhostTestBaseD {
         e.requestFirstPanel();
         vm.prank(buyer);
         e.stalemateSplit();
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.Completed));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Completed));
     }
 
     // ─── D4: keeper tips ───────────────────────────────────────────────────
@@ -293,7 +293,7 @@ contract V5Test is GhostTestBaseD {
         uint256 feeBefore = token.balanceOf(feeRecipient);
         vm.prank(p3);
         court.dismiss(address(e));
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.Completed));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Completed));
         uint256 tip = e.tipOwed(p3);
         assertGt(tip, 0, "keeper paid for closing a stuck appeal");
         uint256 fee = (AMOUNT * FEE_BPS) / 10_000;
@@ -354,7 +354,7 @@ contract V5Test is GhostTestBaseD {
         MockERC20(address(token)).setBlocked(buyer, true);
         vm.warp(block.timestamp + DEPOSIT_TIMEOUT + 1);
         e.expire(); // would have reverted on v4 (push to a blocked buyer)
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.Expired));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Expired));
         MockERC20(address(token)).setBlocked(buyer, false);
         vm.prank(buyer);
         e.claimExpired();
@@ -367,7 +367,7 @@ contract V5Test is GhostTestBaseD {
         MockERC20(address(token)).setBlocked(feeRecipient, true);
         (uint256 dl, bytes memory b, bytes memory s) = _releaseSigs(e);
         e.release(dl, b, s);
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.Completed));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Completed));
         uint256 fee = (AMOUNT * FEE_BPS) / 10_000;
         assertEq(e.owed(seller), AMOUNT - fee);
         assertEq(e.owed(feeRecipient), fee);

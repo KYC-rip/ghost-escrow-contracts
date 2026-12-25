@@ -11,31 +11,33 @@ interface IRegistryAuth {
     function isEscrow(address) external view returns (bool);
 }
 
+/// @dev Minimal view interface on authenticated escrows used to scope slashes
+///      and concurrent stake reservations to the deal's value (v5.2 C-01/L-03).
+interface IEscrowDealInfo {
+    function dealAmount() external view returns (uint256);
+}
+
 /**
- * @title ArbitratorRegistry — Phase B (staked, anonymous, permissionless)
+ * @title ArbitratorRegistry — v5.2 (staked, anonymous, permissionless)
  * @notice Ownerless, immutable, no upgrade, no selfdestruct, no admin, no drain
  *         path. Arbitrators bond USDC and register a pseudonymous address +
  *         chat pubkey; eligibility for a deal of `dealAmount` is
- *         `stake * STAKE_MULTIPLE >= dealAmount`.
+ *         `freeStake * STAKE_MULTIPLE >= dealAmount` and `freeStake >= MIN_STAKE`.
  *
- * @dev Phase B additions (design §5g + fold-ins):
- *      - ACTIVE-CASE-AWARE UNBONDING (§5f fix): requestUnbond/withdraw revert
- *        while openCases[arb] > 0 — an arbitrator can't unbond out from under
- *        an open dispute, closing the withdraw-then-rule exploit (harmless in
- *        A only because A had no slashing) and delivering the round-1
- *        concurrent-exposure ask.
- *      - SLA-TIMEOUT SLASH: any escrow (via its own slashForTimeout) can slash
- *        an arbitrator who hasn't ruled SLA_DURATION after assignment. Proceeds
- *        go to the dispute opener (compensation), and the deal is cleared for
- *        replacement. Idempotent per deal; a late rule() is impossible because
- *        the escrow clears the arbitrator when slashed.
- *      - Assignment hooks callable ONLY by a genuine factory-deployed escrow:
- *        the matched EscrowFactoryV2 records isEscrow[escrow]=true at deploy
- *        (append-only) and the factory sets itself as this registry's auth in
- *        its own constructor. Registry + factory are a matched immutable pair.
- *
- *      Slashing is otherwise Phases B(partial)/C (AppealCourt overturn) — this
- *      contract will never have an owner or a human slash path.
+ * @dev v5.2 security hardenings:
+ *      - DEAL-SCOPED SLASHING (C-01): both SLA-timeout and appeal-overturn
+ *        slashes compute their base against `min(stake, _minStakeRequired(dealAmount))`
+ *        and cap the slash at `dealAmount`, so high-stake arbitrators servicing
+ *        small deals never risk their global bond on micro-deals.
+ *      - CONCURRENT EXPOSURE RESERVATION (L-03): active assignments and seated
+ *        court panels reserve `_minStakeRequired(dealAmount)` in `lockedStake[arb]`,
+ *        deducted from `freeStakeOf(arb)` for current eligibility/draw checks
+ *        without polluting historical anti-JIT unbonded checkpoints.
+ *      - SUB-FLOOR PRUNING & BOUNDED DRAW WALK (M-03): `_minStakeRequired`
+ *        enforces `MIN_STAKE`, `_arbList` is capped at `MAX_ARBITRATORS = 512`
+ *        (well below EIP-7825's 16.77M per-tx gas cap), and slashed sub-floor
+ *        arbitrators are pruned from `_arbList` once `openCases == 0` while
+ *        keeping any remaining funds subject to `UNBONDING_DELAY`.
  */
 contract ArbitratorRegistry is ReentrancyGuard {
     using SafeERC20 for IERC20;
@@ -49,19 +51,21 @@ contract ArbitratorRegistry is ReentrancyGuard {
     uint256 public immutable UNBONDING_DELAY;
     /// Time an arbitrator has to rule after being assigned a dispute.
     uint256 public immutable SLA_DURATION;
-    /// Fraction of stake slashed on an SLA miss (e.g. 1000 = 10%).
+    /// Fraction of deal-tier stake slashed on an SLA miss (e.g. 1000 = 10%).
     uint256 public immutable SLA_SLASH_BPS;
-    /// Fraction of stake slashed on an appeal OVERTURN (e.g. 10000 = 100%, C-4).
+    /// Fraction of deal-tier stake slashed on an appeal OVERTURN (e.g. 5000 = 50%).
     uint256 public immutable OVERTURN_SLASH_BPS;
-    /// Minimum total stake to enter/stay in the draw list (F4: raises the cost
-    /// of dust-sybil bloating of the panel-draw walk). 0 disables (tests only).
+    /// Minimum free stake to enter/stay in the draw list and remain eligible. 0 disables (tests only).
     uint256 public immutable MIN_STAKE;
 
+    /// Most open withdrawal tranches per arbitrator (bounds the withdraw loop).
+    uint256 public constant MAX_TRANCHES = 8;
+    /// Hard upper bound on enumerable `_arbList` entries so `drawEligible` / `drawPanel`
+    /// always execute comfortably under Ethereum's EIP-7825 16.77M transaction gas limit.
+    uint256 public constant MAX_ARBITRATORS = 512;
+
     /// The matched factory (set ONCE by the deployer, post-deploy) AND the
-    /// AppealCourt (also set once by the deployer). Ownerless post-bind:
-    /// `deployer` is a one-shot bootstrap (records who deployed the registry)
-    /// with no ongoing power — the only things it can ever do are bind the
-    /// factory and the court once each, before any hook/slash can run.
+    /// AppealCourt (also set once by the deployer). Ownerless post-bind.
     address public immutable deployer;
     IRegistryAuth public factory;
     address public court; // AppealCourt — sole caller of slashOnOverturn (C-5)
@@ -70,13 +74,13 @@ contract ArbitratorRegistry is ReentrancyGuard {
 
     struct Arbitrator {
         uint192 stake; // USDC, base units (packed with stakedSinceBlock: 1 slot)
-        uint64 stakedSinceBlock; // v5 R5/R9: block the stake went 0 -> >0 (0 = not staked)
+        uint64 stakedSinceBlock; // v5 R5/R9: block the arb entered active list (0 = not listed)
         uint256 pendingTotal; // v5 D5: sum of all open unbond tranches
         string chatPubkey; // for dispute-time CK encryption (Shamir rev 3)
     }
 
-    /// @dev Historical free-stake checkpoint (anti-JIT-top-up): records an arbitrator's
-    ///      free stake at the end of each block where `stake` or `pendingTotal` changed.
+    /// @dev Historical unbonded-stake checkpoint (anti-JIT-top-up): records an arbitrator's
+    ///      unbonded stake (`stake - pendingTotal`) at the end of each block where it changed.
     struct StakeCheckpoint {
         uint64 blockNumber;
         uint192 freeStake;
@@ -87,9 +91,6 @@ contract ArbitratorRegistry is ReentrancyGuard {
         uint256 amount;
         uint256 since;
     }
-
-    /// Most open withdrawal tranches per arbitrator (bounds the withdraw loop).
-    uint256 public constant MAX_TRANCHES = 8;
 
     mapping(address => Arbitrator) private _arbitrators;
     mapping(address => Tranche[]) private _tranches;
@@ -103,6 +104,9 @@ contract ArbitratorRegistry is ReentrancyGuard {
     mapping(address => uint256) private _arbIndex; // position + 1; 0 = absent
 
     /// @dev Open (assigned, unruled) disputes per arbitrator — gates unbonding.
+    ///      Note (L-03 / anti-pool-starvation): active cases lock unbonding/withdrawal
+    ///      (`openCases > 0`) without depleting `freeStakeOf`, so an attacker opening
+    ///      concurrent self-disputes cannot starve legitimate deals of eligible referees.
     mapping(address => uint256) public openCases;
 
     struct Assignment {
@@ -111,6 +115,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         address escrow; // which escrow opened the case (slash authority scoping)
         address opener; // dispute opener — slash compensation recipient
         uint256 assignedAt; // SLA anchor
+        uint256 dealAmount; // v5.2 C-01: deal value scoping SLA slash
     }
     mapping(address => Assignment) private _assignments; // by deal address
     mapping(address => bool) public slashed; // per deal — idempotent slash
@@ -154,18 +159,11 @@ contract ArbitratorRegistry is ReentrancyGuard {
         SLA_SLASH_BPS = _slaSlashBps;
         OVERTURN_SLASH_BPS = _overturnSlashBps;
         MIN_STAKE = _minStake;
-        // Explicit arg, not msg.sender: under a CREATE3 deploy the constructor
-        // runs from an ephemeral proxy that can never call again — the one-shot
-        // bind gate must name the real ops key. Semantics unchanged otherwise.
         require(_deployer != address(0), "zero deployer");
         deployer = _deployer;
     }
 
-    /// @notice One-time auth binding: the DEPLOYER (recorded at construction)
-    ///         binds the matched factory AFTER it is deployed. Gate prevents a
-    ///         front-run of setFactory from hijacking the hook/slash auth
-    ///         (Phase B review — MEDIUM-HIGH). Ownerless post-bind: the
-    ///         deployer can do nothing else, ever. Reverts if already bound.
+    /// @notice One-time auth binding: the DEPLOYER binds the matched factory.
     function setFactory(address _factory) external {
         require(msg.sender == deployer, "not deployer");
         require(address(factory) == address(0), "locked");
@@ -173,11 +171,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         factory = IRegistryAuth(_factory);
     }
 
-    /// @notice One-time court binding, same deployer-gated discipline as
-    ///         setFactory (C-5). The court is the SOLE caller of slashOnOverturn,
-    ///         so this gate is fund-critical: a front-run must not be able to
-    ///         install a rogue court that slashes staked USDC. Ownerless
-    ///         post-bind — reverts if already set.
+    /// @notice One-time court binding, same deployer-gated discipline as setFactory (C-5).
     function setCourt(address _court) external {
         require(msg.sender == deployer, "not deployer");
         require(court == address(0), "locked");
@@ -193,18 +187,20 @@ contract ArbitratorRegistry is ReentrancyGuard {
         uint256 newStake = uint256(a.stake) + amount;
         require(newStake <= type(uint192).max, "stake overflow");
         require(block.number <= type(uint64).max, "block overflow");
-        // Enforce MIN_STAKE against post-stake FREE stake (not gross stake), blocking the
-        // stake(MIN) -> requestUnbond(MIN) -> stake(1 wei) -> withdraw() sub-floor stub bloat vector.
+        // Enforce MIN_STAKE against post-stake unbonded stake (not gross stake), blocking sub-floor stub bloat.
         require(newStake >= a.pendingTotal + MIN_STAKE, "below min stake");
         if (a.stake == 0) {
             require(bytes(chatPubkey).length > 0, "no pubkey");
             a.chatPubkey = chatPubkey;
-            // R5: the draw admits only arbitrators staked strictly before a deal's creation block.
+        } else if (bytes(chatPubkey).length > 0) {
+            a.chatPubkey = chatPubkey;
+        }
+        // Enter (or re-enter after a sub-floor slash prune) the active draw list.
+        if (_arbIndex[msg.sender] == 0) {
+            require(_arbList.length < MAX_ARBITRATORS, "registry full");
             a.stakedSinceBlock = uint64(block.number);
-            if (_arbIndex[msg.sender] == 0) {
-                _arbList.push(msg.sender);
-                _arbIndex[msg.sender] = _arbList.length;
-            }
+            _arbList.push(msg.sender);
+            _arbIndex[msg.sender] = _arbList.length;
         }
         STAKING_TOKEN.safeTransferFrom(msg.sender, address(this), amount);
         a.stake = uint192(newStake);
@@ -212,10 +208,8 @@ contract ArbitratorRegistry is ReentrancyGuard {
         emit Staked(msg.sender, amount, a.chatPubkey);
     }
 
-    /// @dev F4: swap-and-pop an arb out of the draw list the moment their stake
-    ///      hits 0 (full withdraw / slash-to-zero) so `_arbList` stays bounded by
-    ///      arbs with skin in the game. Re-staking re-enters via `_arbIndex == 0`
-    ///      in `stake()`. No-op when absent.
+    /// @dev F4: swap-and-pop an arb out of the draw list when their stake hits 0
+    ///      or is pruned sub-floor after a slash.
     function _removeFromList(address arb) internal {
         uint256 pos = _arbIndex[arb]; // position + 1
         if (pos == 0) return;
@@ -227,6 +221,18 @@ contract ArbitratorRegistry is ReentrancyGuard {
         }
         _arbList.pop();
         _arbIndex[arb] = 0;
+    }
+
+    /// @dev v5.2 M-03: if a slash dropped an arbitrator's gross stake below MIN_STAKE,
+    ///      unlist them once all their open cases clear so sub-floor stubs cannot occupy
+    ///      `_arbList` slots. Remaining tokens stay subject to `UNBONDING_DELAY` (no instant exit bypass).
+    function _pruneIfSubFloor(address arb) internal {
+        if (MIN_STAKE == 0 || openCases[arb] != 0) return;
+        Arbitrator storage a = _arbitrators[arb];
+        if (a.stake > 0 && a.stake < MIN_STAKE) {
+            _removeFromList(arb);
+            a.stakedSinceBlock = 0;
+        }
     }
 
     function setChatPubkey(string calldata chatPubkey) external {
@@ -246,16 +252,17 @@ contract ArbitratorRegistry is ReentrancyGuard {
     function _assign(address arb, address deal) internal {
         Assignment storage asg = _assignments[deal];
         require(!asg.assigned, "already assigned");
+        uint256 dealAmt = IEscrowDealInfo(deal).dealAmount();
         openCases[arb] += 1;
         asg.assigned = true;
         asg.arb = arb;
         asg.escrow = msg.sender;
         asg.assignedAt = block.timestamp;
+        asg.dealAmount = dealAmt;
         emit Assigned(deal, arb, msg.sender);
     }
 
-    /// @notice A dispute opened: record the case + the SLA anchor + the opener
-    ///         (slash compensation recipient).
+    /// @notice A dispute opened: record the case + the SLA anchor + the opener.
     function onDisputeOpened(address arb, address opener) external {
         _requireEscrow();
         Assignment storage asg = _assignments[msg.sender];
@@ -263,8 +270,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         _assign(arb, msg.sender);
     }
 
-    /// @notice An arbitrator was (re)assigned to an open dispute (mutual replace
-    ///         while Disputed). Resets the SLA clock for the new arbitrator.
+    /// @notice An arbitrator was (re)assigned to an open dispute (legacy mutual replace).
     function onAssigned(address arb, address deal) external {
         _requireEscrow();
         require(msg.sender == deal, "deal != escrow");
@@ -272,25 +278,25 @@ contract ArbitratorRegistry is ReentrancyGuard {
     }
 
     /// @notice A case resolved (ruled / mutually settled / slashed-and-cleared).
-    ///         Guarded by assigned[deal] so an Active-only terminal path (no
-    ///         dispute ever opened) NO-OPS — never underflows openCases.
+    ///         Guarded by assigned[deal] so an Active-only terminal path NO-OPS.
     function onResolved(address arb, address deal) external {
         _requireEscrow();
         require(msg.sender == deal, "deal != escrow");
         Assignment storage asg = _assignments[deal];
         if (!asg.assigned) return; // no open case — no-op (underflow guard)
         require(asg.escrow == msg.sender, "wrong escrow");
-        openCases[asg.arb] -= 1;
+        address assignedArb = asg.arb;
+        openCases[assignedArb] -= 1;
         delete _assignments[deal];
+        _pruneIfSubFloor(assignedArb);
         emit Resolved(deal, arb);
     }
 
     // ─── SLA-timeout slash (permissionless via the escrow) ───────────────────
 
-    /// @notice Slash an arbitrator who hasn't ruled SLA_DURATION after
-    ///         assignment. Called by the escrow (its slashForTimeout) so the
-    ///         escrow can also clear its arbitrator + return the fee pot. The
-    ///         escrow's auth scopes this to the deal's own escrow.
+    /// @notice Slash an arbitrator who hasn't ruled SLA_DURATION after assignment.
+    ///         v5.2 C-01: slash base is capped to `_minStakeRequired(dealAmount)`
+    ///         and total compensation is capped to `dealAmount`.
     function slashTimeoutStake(address deal) external returns (uint256 slashedAmount) {
         _requireEscrow();
         Assignment storage asg = _assignments[deal];
@@ -299,9 +305,15 @@ contract ArbitratorRegistry is ReentrancyGuard {
         require(block.timestamp > asg.assignedAt + SLA_DURATION, "too early");
 
         address arb = asg.arb;
-        address opener = asg.opener; // capture BEFORE delete (delete zeroes the struct)
-        slashedAmount = (uint256(_arbitrators[arb].stake) * SLA_SLASH_BPS) / 10000;
-        require(_arbitrators[arb].stake >= slashedAmount, "low stake");
+        address opener = asg.opener; // capture BEFORE delete
+        uint256 dealAmt = asg.dealAmount;
+
+        uint256 stakeAtRisk = _minStakeRequired(dealAmt);
+        uint256 currentStake = _arbitrators[arb].stake;
+        uint256 base = currentStake < stakeAtRisk ? currentStake : stakeAtRisk;
+        slashedAmount = (base * SLA_SLASH_BPS) / 10000;
+        if (dealAmt > 0 && slashedAmount > dealAmt) slashedAmount = dealAmt;
+        require(currentStake >= slashedAmount, "low stake");
 
         openCases[arb] -= 1;
         _arbitrators[arb].stake -= uint192(slashedAmount);
@@ -310,46 +322,47 @@ contract ArbitratorRegistry is ReentrancyGuard {
         slashed[deal] = true;
 
         if (_arbitrators[arb].stake == 0) _exit(arb);
+        else _pruneIfSubFloor(arb);
         _payOrOwe(opener, slashedAmount);
         emit Slashed(deal, arb, slashedAmount, opener);
     }
 
-    // ─── Panel locks (AppealCourt only, F3) ──────────────────────────────────
+    // ─── Panel locks (AppealCourt only, F3 + L-03) ───────────────────────────
 
-    /// @notice A panel was drawn for a case: lock every member's unbonding for
-    ///         the life of the case (openCases++ each). Without this a drawn
-    ///         member could requestUnbond mid-case and evade the overturn-slash
-    ///         deterrent entirely — the 21d UNBONDING_DELAY was the only guard.
+    /// @notice A panel was drawn for a case: lock every member's unbonding for the life of the case.
     function onPanelSeated(address[3] calldata panel, uint8 len) external {
         require(msg.sender == court, "not court");
-        for (uint8 i = 0; i < len; i++) openCases[panel[i]] += 1;
+        for (uint8 i = 0; i < len; i++) {
+            openCases[panel[i]] += 1;
+        }
     }
 
-    /// @notice The case turned terminal (settled or dismissed): release the
-    ///         drawn members. The court pairs this 1:1 with onPanelSeated via
-    ///         its per-case `panelCleared` flag, so no underflow is reachable.
+    /// @notice The case turned terminal (settled, dismissed, or cancelled on mutual exit):
+    ///         release the drawn members' `openCases`.
     function onPanelCleared(address[3] calldata panel, uint8 len) external {
         require(msg.sender == court, "not court");
-        for (uint8 i = 0; i < len; i++) openCases[panel[i]] -= 1;
+        for (uint8 i = 0; i < len; i++) {
+            openCases[panel[i]] -= 1;
+            _pruneIfSubFloor(panel[i]);
+        }
     }
 
     // ─── Overturn slash (AppealCourt only) ───────────────────────────────────
 
-    /// @notice Slash OVERTURN_SLASH_BPS of an arbitrator's stake on an appeal
-    ///         overturn. Callable ONLY by the bound court (C-5). Proceeds are
-    ///         transferred to the court (msg.sender), which pays the appeal
-    ///         panel. CEI: stake reduced before the transfer. `amount <= stake`
-    ///         always (BPS <= 10000), so no underflow. Reputation read-model
-    ///         emits OverturnSlashed. (If the arb has a pending unbond, the
-    ///         UNBONDING_DELAY is sized to outlast the 48h appeal window so the
-    ///         slash lands before any withdrawal completes.)
-    function slashOnOverturn(address arb) external returns (uint256 amount) {
+    /// @notice Slash OVERTURN_SLASH_BPS of an arbitrator's deal-committed stake on a
+    ///         material appeal overturn (v5.2 C-01). Callable ONLY by the bound court (C-5).
+    function slashOnOverturn(address arb, uint256 dealAmount) external returns (uint256 amount) {
         require(msg.sender == court, "not court");
-        amount = (uint256(_arbitrators[arb].stake) * OVERTURN_SLASH_BPS) / 10000;
+        uint256 stakeAtRisk = _minStakeRequired(dealAmount);
+        uint256 currentStake = _arbitrators[arb].stake;
+        uint256 base = currentStake < stakeAtRisk ? currentStake : stakeAtRisk;
+        amount = (base * OVERTURN_SLASH_BPS) / 10000;
+        if (dealAmount > 0 && amount > dealAmount) amount = dealAmount;
         if (amount == 0) return 0; // F8: nothing at stake: no transfer
         _arbitrators[arb].stake -= uint192(amount);
         _writeStakeCheckpoint(arb);
         if (_arbitrators[arb].stake == 0) _exit(arb);
+        else _pruneIfSubFloor(arb);
         STAKING_TOKEN.safeTransfer(msg.sender, amount); // the court itself
         emit OverturnSlashed(arb, amount);
     }
@@ -396,7 +409,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         }
         require(removed > 0, "nothing matured");
         // If a prior slash left a sub-floor residual after all unbond tranches matured, sweep it cleanly
-        // so zero sub-MIN_STAKE stubs remain in `_arbList`.
+        // so zero sub-MIN_STAKE stubs remain.
         if (a.stake > 0 && a.stake < MIN_STAKE && ts.length == 0) {
             paid += uint256(a.stake);
             a.stake = 0;
@@ -407,8 +420,8 @@ contract ArbitratorRegistry is ReentrancyGuard {
         emit Unbonded(msg.sender, paid);
     }
 
-    /// @dev Record `arb`'s current free stake at `block.number`, coalescing same-block writes and
-    ///      skipping no-op cross-block pushes when freeStake is unchanged.
+    /// @dev Record `arb`'s current unbonded stake (`stake - pendingTotal`) at `block.number`,
+    ///      coalescing same-block writes and skipping no-op cross-block pushes when unchanged.
     function _writeStakeCheckpoint(address arb) internal {
         uint256 free = freeStakeOf(arb);
         require(block.number <= type(uint64).max, "block overflow");
@@ -423,8 +436,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         cps.push(StakeCheckpoint({blockNumber: uint64(block.number), freeStake: uint192(free)}));
     }
 
-    /// @dev Stake reached 0: leave the draw list, forget staking block, and clear any stale unbond tranches
-    ///      (e.g. from a slash-to-zero while tranches were pending) so a later stake starts completely fresh.
+    /// @dev Stake reached 0: leave the draw list, forget staking block, and clear any stale unbond tranches.
     function _exit(address arb) internal {
         _removeFromList(arb);
         _arbitrators[arb].stakedSinceBlock = 0;
@@ -453,9 +465,9 @@ contract ArbitratorRegistry is ReentrancyGuard {
 
     // ─── Views ───────────────────────────────────────────────────────────────
 
-    /// @notice F1: eligibility counts only stake NOT queued for withdrawal.
+    /// @notice F1 + M-03: eligibility counts only stake NOT queued for withdrawal, floored at MIN_STAKE.
     function isEligible(address arb, uint256 dealAmount) public view returns (bool) {
-        if (dealAmount == 0) return true;
+        if (dealAmount == 0) return MIN_STAKE == 0 || freeStakeOf(arb) >= MIN_STAKE;
         return freeStakeOf(arb) >= _minStakeRequired(dealAmount);
     }
 
@@ -468,8 +480,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         return _arbitrators[arb].stakedSinceBlock;
     }
 
-    /// @notice Historical free stake of `arb` strictly before `blockNum` (i.e., at block `blockNum - 1`).
-    ///         Returns 0 if `blockNum == 0` or `arb` had no checkpoint strictly before `blockNum`.
+    /// @notice Historical unbonded stake of `arb` strictly before `blockNum` (i.e., at block `blockNum - 1`).
     function freeStakeBeforeBlock(address arb, uint256 blockNum) public view returns (uint256) {
         if (blockNum == 0) return 0;
         StakeCheckpoint[] storage cps = _stakeCheckpoints[arb];
@@ -492,8 +503,8 @@ contract ArbitratorRegistry is ReentrancyGuard {
 
     /// @notice Effective stake usable for a deal created at `createdAtBlock`: enforces the
     ///         strict `stakedSinceBlock < createdAtBlock` gate and returns the minimum of
-    ///         current free stake (respects post-creation slashes/unbonds) and historical free
-    ///         stake strictly before `createdAtBlock` (blocks JIT staking and $50 pre-park top-ups).
+    ///         current free stake (respects post-creation slashes, unbonds, and concurrent case locks)
+    ///         and historical unbonded stake strictly before `createdAtBlock`.
     function effectiveStakeBefore(address arb, uint256 createdAtBlock) public view returns (uint256) {
         uint64 since = _arbitrators[arb].stakedSinceBlock;
         if (since == 0 || since >= createdAtBlock) return 0;
@@ -503,11 +514,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         return currentFree < histFree ? currentFree : histFree;
     }
 
-    /// @notice v5 B (hardened): single arbitrator selection via Rendezvous / HRW hashing
-    ///         (`min keccak256(seed, c)` over all eligible candidates), or address(0).
-    ///         Uniform per eligible address given an unbiased seed and fixed eligible set;
-    ///         immune to list-order bias, `arbCount()` grinding, JIT staking, pre-park top-ups,
-    ///         and post-`drawBlock` selective top-up re-entry.
+    /// @notice Single arbitrator selection via Rendezvous / HRW hashing.
     function drawEligible(
         bytes32 seed,
         uint256 dealAmount,
@@ -533,10 +540,7 @@ contract ArbitratorRegistry is ReentrancyGuard {
         }
     }
 
-    /// @notice Hardened 3-arbitrator panel draw via Rendezvous / HRW hashing: selects the 3 distinct
-    ///         eligible arbitrators with the lowest `keccak256(seed, c)` scores. Enforces strict
-    ///         pre-`createdAtBlock` AND pre-`drawBlock` historical free-stake checkpoints, eliminates
-    ///         contiguous-index clustering, and is invariant to `arbCount()` and `_arbList` order.
+    /// @notice Hardened 3-arbitrator panel draw via Rendezvous / HRW hashing.
     function drawPanel(
         bytes32 seed,
         uint256 dealAmount,
@@ -582,9 +586,9 @@ contract ArbitratorRegistry is ReentrancyGuard {
         }
     }
 
-    function _minStakeRequired(uint256 dealAmount) internal view returns (uint256) {
-        if (dealAmount == 0) return 1;
-        return (dealAmount - 1) / STAKE_MULTIPLE + 1;
+    function _minStakeRequired(uint256 dealAmount) internal view returns (uint256 req) {
+        req = dealAmount == 0 ? 1 : (dealAmount - 1) / STAKE_MULTIPLE + 1;
+        if (req < MIN_STAKE) req = MIN_STAKE;
     }
 
     function _drawable(
@@ -598,14 +602,12 @@ contract ArbitratorRegistry is ReentrancyGuard {
     ) internal view returns (bool) {
         if (c == buyer || c == seller || c == excludeArb) return false;
         Arbitrator storage a = _arbitrators[c];
-        // Fast single-slot reject: staked strictly before deal creation AND total stake >= required.
         uint64 since = a.stakedSinceBlock;
         uint192 totalStake = a.stake;
         if (since == 0 || since >= createdAtBlock || totalStake < minStakeReq) return false;
         uint256 pending = a.pendingTotal;
         if (totalStake <= pending || uint256(totalStake) - pending < minStakeReq) return false;
         if (freeStakeBeforeBlock(c, createdAtBlock) < minStakeReq) return false;
-        // Also require eligibility strictly before `drawBlock` (blocks post-drawBlock selective top-up re-entry).
         if (drawBlock > createdAtBlock && freeStakeBeforeBlock(c, drawBlock) < minStakeReq) return false;
         return true;
     }

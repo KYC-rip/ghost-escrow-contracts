@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import {Test} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {GhostEscrowBase} from "../../src/GhostEscrowBase.sol";
 import {GhostEscrowV2CImpl} from "../../src/GhostEscrowV2CImpl.sol";
 import {GhostEscrowV2OpenCImpl} from "../../src/GhostEscrowV2OpenCImpl.sol";
 import {EscrowCloneFactory} from "../../src/EscrowCloneFactory.sol";
@@ -73,7 +74,7 @@ contract MockSequentialTemplate {
         upholds += 1;
     }
 
-    function settleAppealOverturn(uint256 b, uint256 s) external {
+    function settleAppealOverturn(uint256 b, uint256 s, bytes32, bool) external {
         overturns += 1;
         lastBuyerAmount = b;
         lastSellerAmount = s;
@@ -139,7 +140,7 @@ abstract contract GhostTestBaseD is Test {
         registry = new ArbitratorRegistry(
             IERC20(address(token)), STAKE_MULTIPLE, UNBONDING, SLA_DURATION, SLA_SLASH_BPS, OVERTURN_SLASH_BPS, 0, address(this)
         );
-        factory = new EscrowCloneFactory(registry, feeRecipient, FEE_BPS, 0, address(this));
+        factory = new EscrowCloneFactory(registry, feeRecipient, FEE_BPS, 0, address(this), new address[](0));
         court = new AppealCourt(registry);
         registry.setFactory(address(factory));
         registry.setCourt(address(court));
@@ -192,7 +193,7 @@ abstract contract GhostTestBaseD is Test {
         token.approve(address(e), AMOUNT);
         vm.prank(buyer);
         e.deposit(AMOUNT);
-        assertEq(uint256(e.state()), uint256(GhostEscrowV2CImpl.State.Active));
+        assertEq(uint256(e.state()), uint256(GhostEscrowBase.State.Active));
     }
 
     /// Opens the dispute and, for a low-value deal, runs the v5 random draw (seats whoever is drawable —

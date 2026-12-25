@@ -437,11 +437,18 @@ contract GhostEscrowV2 is ReentrancyGuard, EIP712 {
         _settleRuling(rulingBuyerAmount, rulingSellerAmount, potTo);
     }
 
-    function settleAppealOverturn(uint256 buyerAmount, uint256 sellerAmount) external nonReentrant {
+    function settleAppealOverturn(
+        uint256 buyerAmount,
+        uint256 sellerAmount,
+        bytes32 rationaleHash,
+        bool slashArb
+    ) external nonReentrant {
         require(msg.sender == ARBITRATOR_REGISTRY.court(), "not court");
         require(state == State.RuledPendingAppeal && appealed, "not appealable");
         require(buyerAmount + sellerAmount == dealAmount, "sum != dealAmount");
-        _settleRuling(buyerAmount, sellerAmount, disputeOpener);
+        rulingRationale = rationaleHash;
+        address potTo = slashArb ? disputeOpener : (_openerWon(buyerAmount, sellerAmount) ? disputeOpener : arbitrator);
+        _settleRuling(buyerAmount, sellerAmount, potTo);
     }
 
     function _settleRuling(uint256 buyerAmount, uint256 sellerAmount, address potTo) internal {
