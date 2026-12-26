@@ -47,9 +47,12 @@ contract GhostEscrowV2OpenCImpl is GhostEscrowBase {
         uint256 _arbFeeBps,
         uint256 _minArbFee,
         uint256 _tipBps,
-        uint256 _minTip
+        uint256 _minTip,
+        address _secondaryToken
     )
-        GhostEscrowBase(_factory, _registry, _highValueThreshold, _arbFeeBps, _minArbFee, _tipBps, _minTip)
+        GhostEscrowBase(
+            _factory, _registry, _highValueThreshold, _arbFeeBps, _minArbFee, _tipBps, _minTip, _secondaryToken
+        )
     {}
 
     function initialize(address _feeRecipient, uint256 _platformFeeBps, bytes calldata initData) external {

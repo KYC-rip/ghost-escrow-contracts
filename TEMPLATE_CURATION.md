@@ -15,8 +15,7 @@ that append safe.
    `msg.sender == FACTORY`, is one-shot, and the implementation constructor
    self-locks (`_initialized = true`) so the bare implementation can never be
    a deal.
-2. **Token, deal-floor & random-draw gates.** `initialize` binds `_token ==
-   address(registry.STAKING_TOKEN())`, enforces `_dealAmount >= MIN_DEAL_AMOUNT`,
+2. **Token, deal-floor & random-draw gates.** `initialize` binds `isSupportedToken(_token)` (`_token == address(registry.STAKING_TOKEN())` or an immutable verified 6-decimal USD `SECONDARY_TOKEN` such as Mainnet USDT), enforces `_dealAmount >= MIN_DEAL_AMOUNT`,
    and rejects pre-nominated arbitrators (`_arbitrator == address(0) &&
    _arbitratorFee == 0`), BEFORE any state becomes fundable.
 3. **Court gate.** `initialize` requires `registry.court() != address(0)`.
@@ -74,9 +73,9 @@ that append safe.
   the implementation address + codehash + source ref when the
   `TemplateAdded` tx lands.
 
-## Registered templates (Ethereum Mainnet v5.2 — Factory `0x000000D0c13fe25337697704A8a92fD854E8FAc7`)
+## Registered templates (Ethereum Mainnet v5.3 — Factory `0x0000003ef9Ee62c39d00AAC78049E23E7619Fac7`)
 
 | Template | Implementation | Runtime Codehash | Review | Registered |
 |----------|----------------|------------------|--------|------------|
-| `GhostEscrowV2CImpl` (standard) | `0x0000006Fa0dB6f1706d236B2a18a594dECB7deA1` | `0xc0de316f883fc76008a90006483535673873638f539d894c4c00a1b63f1bf9b8` | v5.2 pre-prod audit (349/349 tests) | Block `26706613` (2026-12-25, genesis) |
-| `GhostEscrowV2OpenCImpl` (open/claim-link) | `0x0000004E500A57fE572e914E4BB4a88cC4f4dEa1` | `0x7986450928bc00bfa72a214ce69f3fda5d4f607550eb37167ea0034b827420d7` | v5.2 pre-prod audit (349/349 tests) | Block `26706613` (2026-12-25, genesis) |
+| `GhostEscrowV2CImpl` (standard, dual USDT+USDC) | `0x0000008254183B994C4B3c0Bfcd657B48B44DEa1` | `0xcda0b8de7092ff3e156827d7dc5045706b8a29140d6ee840c0eeaab2107e9913` | v5.3 dual-token audit (354/354 tests) | Block `26711957` (2026-12-26, genesis) |
+| `GhostEscrowV2OpenCImpl` (open/claim-link, dual USDT+USDC) | `0x00000Fd97A2132Beb8704e07dee8Cda33ef1DEA1` | `0x77a348e27caab3576015e6b406e95a77e46e60a657ae7c54e477b75e6e1fe5b4` | v5.3 dual-token audit (354/354 tests) | Block `26711957` (2026-12-26, genesis) |

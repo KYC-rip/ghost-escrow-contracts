@@ -53,7 +53,7 @@ contract PhaseDFactoryTest is GhostTestBaseD {
         // Fresh factory with a 48h delay; templates unusable until it elapses.
         EscrowCloneFactory delayed =
             new EscrowCloneFactory(registry, feeRecipient, FEE_BPS, 48 hours, address(this), new address[](0));
-        GhostEscrowV2CImpl impl = new GhostEscrowV2CImpl(address(delayed), registry, 25_000e6, 100, 5e6, 1, 1e5);
+        GhostEscrowV2CImpl impl = new GhostEscrowV2CImpl(address(delayed), registry, 25_000e6, 100, 5e6, 1, 1e5, address(0));
         delayed.addTemplate(address(impl));
         _stakeArbEligible();
         vm.expectRevert(bytes("template not active"));
@@ -151,7 +151,7 @@ contract PhaseDFactoryTest is GhostTestBaseD {
             IERC20(address(token)), STAKE_MULTIPLE, UNBONDING, SLA_DURATION, SLA_SLASH_BPS, OVERTURN_SLASH_BPS, 0, address(this)
         );
         EscrowCloneFactory f2 = new EscrowCloneFactory(reg2, feeRecipient, FEE_BPS, 0, address(this), new address[](0));
-        GhostEscrowV2CImpl impl2 = new GhostEscrowV2CImpl(address(f2), reg2, 25_000e6, 100, 5e6, 1, 1e5);
+        GhostEscrowV2CImpl impl2 = new GhostEscrowV2CImpl(address(f2), reg2, 25_000e6, 100, 5e6, 1, 1e5, address(0));
         f2.addTemplate(address(impl2));
         reg2.setFactory(address(f2));
         _fund(arb, STAKE_FOR_AMOUNT);

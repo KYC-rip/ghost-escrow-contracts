@@ -102,10 +102,18 @@ contract AppealCourt is ReentrancyGuard {
     event AppealResolved(address indexed deal, Outcome outcome, uint256 panelPayout, uint256 appellantRefund);
     event FirstRulingApplied(address indexed deal);
     event OwedCredited(address indexed to, uint256 amount);
+    event OwedTokenCredited(address indexed token, address indexed to, uint256 amount);
     event OwedWithdrawn(address indexed to, uint256 amount);
+    event OwedTokenWithdrawn(address indexed token, address indexed to, uint256 amount);
 
-    /// v5 F3/R3: panel pay / bond refunds a recipient couldn't receive (token blocklist); pull via withdrawOwed.
-    mapping(address => uint256) public owed;
+    /// v5.3: per-token pull fallback for panel pay / bond refunds a recipient couldn't receive
+    /// (e.g. USDC or USDT blocklist) so multi-token appeal bonds are strictly isolated per token.
+    mapping(IERC20 => mapping(address => uint256)) public owedByToken;
+
+    /// @notice Backwards-compatible view returning STAKING_TOKEN owed balance.
+    function owed(address who) external view returns (uint256) {
+        return owedByToken[STAKING_TOKEN][who];
+    }
 
     constructor(ArbitratorRegistry _registry) {
         require(address(_registry) != address(0), "zero registry");
@@ -356,21 +364,31 @@ contract AppealCourt is ReentrancyGuard {
         try IEscrowCourtHooks(deal).creditKeeperTip(msg.sender) {} catch {}
     }
 
-    /// @dev F3/R3: a recipient's blocklist must never revert a settlement.
+    /// @dev F3/R3 + v5.3: a recipient's blocklist must never revert a settlement; credit per-token pull balance.
     function _payOrOwe(IERC20 tkn, address to, uint256 amount) internal {
         if (amount == 0) return;
         if (!tkn.trySafeTransfer(to, amount)) {
-            owed[to] += amount;
-            emit OwedCredited(to, amount);
+            owedByToken[tkn][to] += amount;
+            if (tkn == STAKING_TOKEN) emit OwedCredited(to, amount);
+            emit OwedTokenCredited(address(tkn), to, amount);
         }
     }
 
     function withdrawOwed() external nonReentrant {
-        uint256 amount = owed[msg.sender];
+        _withdrawOwed(STAKING_TOKEN);
+    }
+
+    function withdrawOwedToken(IERC20 tkn) external nonReentrant {
+        _withdrawOwed(tkn);
+    }
+
+    function _withdrawOwed(IERC20 tkn) internal {
+        uint256 amount = owedByToken[tkn][msg.sender];
         require(amount > 0, "nothing owed");
-        owed[msg.sender] = 0;
-        STAKING_TOKEN.safeTransfer(msg.sender, amount);
-        emit OwedWithdrawn(msg.sender, amount);
+        owedByToken[tkn][msg.sender] = 0;
+        tkn.safeTransfer(msg.sender, amount);
+        if (tkn == STAKING_TOKEN) emit OwedWithdrawn(msg.sender, amount);
+        emit OwedTokenWithdrawn(address(tkn), msg.sender, amount);
     }
 
     // ─── Timeout escapes (bounded liveness) ──────────────────────────────────

@@ -46,10 +46,13 @@ contract DeployC3Factory is Script {
 ///        forge script script/DeployV.s.sol:DeployV --rpc-url <chain> \
 ///        --private-key $OPS_KEY --broadcast
 contract DeployV is Script {
+    address internal constant MAINNET_USDT = 0xdAC17F958D2ee523a2206206994597C13D831ec7;
+
     struct Cfg {
         address feeRecipient;
         uint256 platformFeeBps;
         address stakingToken;
+        address secondaryToken;
         uint256 stakeMultiple;
         uint256 unbondingDelay;
         uint256 slaDuration;
@@ -76,6 +79,7 @@ contract DeployV is Script {
             feeRecipient: vm.envAddress("FEE_RECIPIENT"),
             platformFeeBps: vm.envOr("PLATFORM_FEE_BPS", uint256(50)),
             stakingToken: vm.envAddress("STAKING_TOKEN"),
+            secondaryToken: vm.envOr("SECONDARY_TOKEN", block.chainid == 1 ? MAINNET_USDT : address(0)),
             stakeMultiple: vm.envOr("STAKE_MULTIPLE", uint256(10)),
             unbondingDelay: vm.envOr("UNBONDING_DELAY", uint256(21 days)),
             slaDuration: vm.envOr("SLA_DURATION", uint256(7 days)),
@@ -102,6 +106,7 @@ contract DeployV is Script {
             require(curator != ops, "mainnet requires separate offline curator key");
             require(cfg.feeRecipient != ops && cfg.feeRecipient != curator, "mainnet requires isolated feeRecipient");
             require(cfg.minStake >= 250e6, "mainnet minStake < $250");
+            require(cfg.secondaryToken != address(0) && cfg.secondaryToken != cfg.stakingToken, "bad secondaryToken");
         }
 
         bytes32 sReg = vm.envOr("SALT_REGISTRY", bytes32(0));
@@ -143,12 +148,18 @@ contract DeployV is Script {
         );
         stdImpl = _deploy(
             sStd,
-            abi.encodePacked(type(GhostEscrowV2CImpl).creationCode, abi.encode(pFac, registry, cfg.highValueThreshold, uint256(100), uint256(5e6), uint256(1), uint256(1e5))),
+            abi.encodePacked(
+                type(GhostEscrowV2CImpl).creationCode,
+                abi.encode(pFac, registry, cfg.highValueThreshold, uint256(100), uint256(5e6), uint256(1), uint256(1e5), cfg.secondaryToken)
+            ),
             c3.predict(ops, sStd)
         );
         openImpl = _deploy(
             sOpen,
-            abi.encodePacked(type(GhostEscrowV2OpenCImpl).creationCode, abi.encode(pFac, registry, cfg.highValueThreshold, uint256(100), uint256(5e6), uint256(1), uint256(1e5))),
+            abi.encodePacked(
+                type(GhostEscrowV2OpenCImpl).creationCode,
+                abi.encode(pFac, registry, cfg.highValueThreshold, uint256(100), uint256(5e6), uint256(1), uint256(1e5), cfg.secondaryToken)
+            ),
             c3.predict(ops, sOpen)
         );
         address[] memory genesisTemplates = new address[](2);
@@ -216,6 +227,7 @@ contract DeployV is Script {
         );
         string memory tail = string.concat(
             '"stakingToken":"', vm.toString(cfg.stakingToken), '",',
+            '"secondaryToken":"', vm.toString(cfg.secondaryToken), '",',
             '"feeRecipient":"', vm.toString(cfg.feeRecipient), '",',
             '"curator":"', vm.toString(curator), '",',
             '"platformFeeBps":', vm.toString(cfg.platformFeeBps), ",",

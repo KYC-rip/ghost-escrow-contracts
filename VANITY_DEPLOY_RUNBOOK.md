@@ -1,7 +1,7 @@
 # Ghost Escrow v2 — vanity CREATE3 deploy runbook
 
 Operationalizes `script/DeployV.s.sol` with the **final** ground salts in
-`vanity-salts.json` (grinder complete 2026-09-02; **live on Ethereum Mainnet as v5.2 at blocks `26706608`–`26706615`**).
+`vanity-salts.json` (**live on Ethereum Mainnet as v5.3 dual-token USDT+USDC at block `26711957`**; prior empty v5.2 factory `0x000000D0…FAc7` permanently renounced at block `26711962`).
 This runbook is the *how*; the *whether/when* gates live in
 `plans/ghost-escrow-mainnet-launch-checklist.md` and key custody in
 `plans/ghost-escrow-ops-manual.md §D`.
@@ -15,11 +15,11 @@ non-vanity address.
 
 | Contract | Suffix | Address |
 |---|---|---|
-| registry (`ArbitratorRegistry`) | `5afe` | `0x000000aeee00daeaaa9e776db4bf451a5ece5afe` |
-| factory (`EscrowCloneFactory`) | `fac7` | `0x000000d0c13fe25337697704a8a92fd854e8fac7` |
-| court (`AppealCourt`) | `5ea1` | `0x0000009193e7460be143a4d86e18cce5803f5ea1` |
-| stdImpl (`GhostEscrowV2CImpl`) | `dea1` | `0x0000006fa0db6f1706d236b2a18a594decb7dea1` |
-| openImpl (`GhostEscrowV2OpenCImpl`) | `dea1` | `0x0000004e500a57fe572e914e4bb4a88cc4f4dea1` |
+| registry (`ArbitratorRegistry`) | `5afe` | `0x000000a361522ac363ca61f24CB831f4Cb495afe` |
+| factory (`EscrowCloneFactory`) | `fac7` | `0x0000003ef9Ee62c39d00AAC78049E23E7619Fac7` |
+| court (`AppealCourt`) | `5ea1` | `0x000007B10dE331183199E610fbb0d1E4d5755EA1` |
+| stdImpl (`GhostEscrowV2CImpl`) | `dea1` | `0x0000008254183B994C4B3c0Bfcd657B48B44DEa1` |
+| openImpl (`GhostEscrowV2OpenCImpl`) | `dea1` | `0x00000Fd97A2132Beb8704e07dee8Cda33ef1DEA1` |
 
 > **Two templates, both `dea1`.** `DeployV` deploys the standard *and* open
 > escrow implementations (why `dea1` was ground with `wanted=2`). If a single
@@ -60,20 +60,21 @@ export OPS=0x4d0E5F0f2B6Fbd35E0850dBC7747306AF9Ba7D5B   # asserts key == namespa
 export EXPECTED_CHAIN_ID=<chain-id>
 export ACTIVATION_DELAY=172800                           # 48h template timelock
 
-# --- economics (shipped Ethereum Mainnet v5.2 profile) ---
+# --- economics (shipped Ethereum Mainnet v5.3 dual-token profile) ---
 export STAKING_TOKEN=0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
+export SECONDARY_TOKEN=0xdAC17F958D2ee523a2206206994597C13D831ec7
 export FEE_RECIPIENT=0xE6a10d17640d1C1Cb7e2723Ad134482957BE12d4
 export CURATOR=0x8aaafbDb70d4488bc80517B2B3397Cb2DE9Fe025
 export PLATFORM_FEE_BPS=50                # 0.5%
 export MIN_STAKE=250000000                # 250 USDC (6dp)
-export HIGH_VALUE_THRESHOLD=100000000000  # 100,000 USDC
+export HIGH_VALUE_THRESHOLD=100000000000  # 100,000 USD (6dp)
 
 # --- salts (verbatim from vanity-salts.json) ---
-export SALT_REGISTRY=0x023100000000000000000000000000000000000000000000b3b7588212000000
-export SALT_FACTORY=0x069800000000000000000000000000000000000000000000f3186f0103000000
-export SALT_COURT=0x00310000000000000000000000000000000000000000000035ffd7ad63000000
-export SALT_STD=0x023100000000000000000000000000000000000000000000fdd6d7d806000000
-export SALT_OPEN=0x033100000000000000000000000000000000000000000000e08bf9c00a000000
+export SALT_REGISTRY=0x06980000000000000000000000000000000000000000000011c9bd7c18000000
+export SALT_FACTORY=0x023100000000000000000000000000000000000000000000ce1f5fcd47000000
+export SALT_COURT=0x1d5c410a765f33350000000000000000000000000000000044df511307000000
+export SALT_STD=0x0498000000000000000000000000000000000000000000000305c5bc36000000
+export SALT_OPEN=0x1d5c410a765f333500000000000000000000000000000000f8e8940120000000
 
 # dry-run first (no --broadcast): confirm the 5 predicted addresses match the table
 forge script script/DeployV.s.sol:DeployV --rpc-url <chain> --private-key $OPS_KEY

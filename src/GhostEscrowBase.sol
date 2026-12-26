@@ -58,6 +58,8 @@ abstract contract GhostEscrowBase is ReentrancyGuard {
 
     address public immutable FACTORY;
     ArbitratorRegistry public immutable ARBITRATOR_REGISTRY;
+    /// v5.3: optional second allowed 6-decimal USD deal token (e.g. Mainnet USDT; address(0) disables).
+    address public immutable SECONDARY_TOKEN;
     uint256 public immutable HIGH_VALUE_THRESHOLD;
     uint256 public immutable ARB_FEE_BPS;
     uint256 public immutable MIN_ARB_FEE;
@@ -164,7 +166,8 @@ abstract contract GhostEscrowBase is ReentrancyGuard {
         uint256 _arbFeeBps,
         uint256 _minArbFee,
         uint256 _tipBps,
-        uint256 _minTip
+        uint256 _minTip,
+        address _secondaryToken
     ) {
         require(_factory != address(0), "zero factory");
         require(address(_registry) != address(0), "zero registry");
@@ -172,6 +175,7 @@ abstract contract GhostEscrowBase is ReentrancyGuard {
         require(_arbFeeBps <= 1000 && _tipBps <= 100, "bad fee params");
         FACTORY = _factory;
         ARBITRATOR_REGISTRY = _registry;
+        SECONDARY_TOKEN = _secondaryToken;
         HIGH_VALUE_THRESHOLD = _highValueThreshold;
         ARB_FEE_BPS = _arbFeeBps;
         MIN_ARB_FEE = _minArbFee;
@@ -191,6 +195,12 @@ abstract contract GhostEscrowBase is ReentrancyGuard {
         require(msg.sender == ARBITRATOR_REGISTRY.court(), "not court");
     }
 
+    function isSupportedToken(address _token) public view returns (bool) {
+        if (_token == address(0)) return false;
+        return _token == address(ARBITRATOR_REGISTRY.STAKING_TOKEN())
+            || (_token == SECONDARY_TOKEN && SECONDARY_TOKEN != address(0));
+    }
+
     function _initCommon(
         address _token,
         address _feeRecipient,
@@ -208,7 +218,7 @@ abstract contract GhostEscrowBase is ReentrancyGuard {
         require(_autoReleaseDelay >= MIN_AUTO_RELEASE && _autoReleaseDelay <= MAX_AUTO_RELEASE, "bad auto-release");
         require(_depositTimeout >= MIN_DEPOSIT_TIMEOUT && _depositTimeout <= MAX_DEPOSIT_TIMEOUT, "bad deposit timeout");
         require(ARBITRATOR_REGISTRY.court() != address(0), "no court");
-        require(_token == address(ARBITRATOR_REGISTRY.STAKING_TOKEN()), "token != staking token");
+        require(isSupportedToken(_token), "token != staking token");
 
         token = IERC20(_token);
         feeRecipient = _feeRecipient;

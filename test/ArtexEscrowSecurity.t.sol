@@ -31,8 +31,8 @@ contract ArtexEscrowSecurityTest is GhostTestBaseD {
         court = new AppealCourt(registry);
         registry.setFactory(address(factory));
         registry.setCourt(address(court));
-        stdImpl = new GhostEscrowV2CImpl(address(factory), registry, 25_000e6, 100, 5e6, 1, 1e5);
-        openImpl = new GhostEscrowV2OpenCImpl(address(factory), registry, 25_000e6, 100, 5e6, 1, 1e5);
+        stdImpl = new GhostEscrowV2CImpl(address(factory), registry, 25_000e6, 100, 5e6, 1, 1e5, address(0));
+        openImpl = new GhostEscrowV2OpenCImpl(address(factory), registry, 25_000e6, 100, 5e6, 1, 1e5, address(0));
         factory.addTemplate(address(stdImpl));
         factory.addTemplate(address(openImpl));
     }

@@ -37,8 +37,8 @@ contract V5_2_AuditFixesTest is GhostTestBaseD {
         court = new AppealCourt(registry);
         registry.setFactory(address(factory));
         registry.setCourt(address(court));
-        stdImpl = new GhostEscrowV2CImpl(address(factory), registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5);
-        openImpl = new GhostEscrowV2OpenCImpl(address(factory), registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5);
+        stdImpl = new GhostEscrowV2CImpl(address(factory), registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5, address(0));
+        openImpl = new GhostEscrowV2OpenCImpl(address(factory), registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5, address(0));
         factory.addTemplate(address(stdImpl));
         factory.addTemplate(address(openImpl));
     }
@@ -477,9 +477,9 @@ contract V5_2_AuditFixesTest is GhostTestBaseD {
         // Deploy sequence: stdImpl (nonce N), openImpl (nonce N+1), factory (nonce N+2).
         address predictedFactory = vm.computeCreateAddress(address(this), nextNonce + 2);
         GhostEscrowV2CImpl gStd =
-            new GhostEscrowV2CImpl(predictedFactory, registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5);
+            new GhostEscrowV2CImpl(predictedFactory, registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5, address(0));
         GhostEscrowV2OpenCImpl gOpen =
-            new GhostEscrowV2OpenCImpl(predictedFactory, registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5);
+            new GhostEscrowV2OpenCImpl(predictedFactory, registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5, address(0));
         address[] memory genesis = new address[](2);
         genesis[0] = address(gStd);
         genesis[1] = address(gOpen);
@@ -495,7 +495,7 @@ contract V5_2_AuditFixesTest is GhostTestBaseD {
 
         // Any subsequent template added via addTemplate() MUST wait the full 48h timelock.
         GhostEscrowV2CImpl futureTpl =
-            new GhostEscrowV2CImpl(predictedFactory, registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5);
+            new GhostEscrowV2CImpl(predictedFactory, registry, MAINNET_HV_THRESHOLD, 100, 5e6, 1, 1e5, address(0));
         prodFactory.addTemplate(address(futureTpl));
         vm.expectRevert(bytes("template not active"));
         prodFactory.createDeal(address(futureTpl), _initData(buyer, seller), bytes32(uint256(7002)));

@@ -307,6 +307,6 @@ contract SecurityFixesTest is GhostTestBaseD {
         assertEq(stdImpl.HIGH_VALUE_THRESHOLD(), 25_000e6);
         assertEq(openImpl.HIGH_VALUE_THRESHOLD(), 25_000e6);
         vm.expectRevert(bytes("zero threshold"));
-        new GhostEscrowV2CImpl(address(factory), registry, 0, 100, 5e6, 1, 1e5);
+        new GhostEscrowV2CImpl(address(factory), registry, 0, 100, 5e6, 1, 1e5, address(0));
     }
 }
